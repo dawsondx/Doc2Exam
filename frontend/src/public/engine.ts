@@ -1,6 +1,7 @@
 import type { ExportFileDto } from "../api/endpoints";
 import type {
   AIProfileDto,
+  BlockRanges,
   ConsentStatusDto,
   DocumentDto,
   EstimateDto,
@@ -15,7 +16,6 @@ import {
   byokFingerprint,
   getByokSettings,
   getByokSummary,
-  type AiBlock,
   type AiTask,
 } from "./aiClient";
 import { buildExportBlob } from "./exportDocx";
@@ -39,9 +39,9 @@ import {
   type StoredJob,
 } from "./model";
 import { mediaTypeOf, parseDocumentFile } from "./parse";
+import { extractionScope, requestBlocks } from "./scope";
 import { loadState, saveState } from "./store";
 import {
-  assembleChunks,
   buildSlots,
   dedupeCandidates,
   distributeQuota,
@@ -205,7 +205,10 @@ function persist(immediate = false) {
 
 function jobDto(job: StoredJob): JobDto {
   const { payload, ...dto } = job;
-  return clone({ ...dto, generation_id: payload.generation_id, document_ids: payload.document_ids, question_config: payload.question_config });
+  return clone({
+    ...dto, ranges: payload.ranges, auto_generate: payload.auto_generate,
+    generation_id: payload.generation_id, document_ids: payload.document_ids, question_config: payload.question_config,
+  });
 }
 
 function findJob(id: string): StoredJob | undefined {
@@ -503,7 +506,7 @@ function parseCandidates(
       continue;
     }
     candidates.push({
-      source_block_id: blockId,
+      source_block_id: block.id,
       content,
       bloom_level: bloom,
       category,
@@ -517,8 +520,8 @@ function parseCandidates(
 }
 
 async function extractChunk(job: StoredJob, blocks: SourceBlock[], quota: number): Promise<CandidatePoint[]> {
-  const allowed = new Map(blocks.map((block) => [block.id, block]));
-  const payload: AiBlock[] = blocks.map((block) => ({ id: block.id, text: block.text }));
+  const payload = requestBlocks(blocks);
+  const allowed = new Map(payload.map(({ id }, i) => [id, blocks[i]]));
   let repair: string | undefined;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     let raw: unknown;
@@ -612,23 +615,7 @@ function supplementCandidates(
 
 async function runExtraction(job: StoredJob) {
   const documents = selectedDocuments(job.payload.document_ids ?? []);
-  const blocks: SourceBlock[] = [];
-  let chars = 0;
-  for (const document of documents) {
-    if (chars >= PUBLIC_LIMITS.maxExtractionChars) break;
-    for (const block of document.blocks) {
-      if (chars >= PUBLIC_LIMITS.maxExtractionChars) break;
-      const remaining = PUBLIC_LIMITS.maxExtractionChars - chars;
-      const text = block.text.slice(0, remaining);
-      blocks.push(text === block.text ? block : { ...block, text });
-      chars += text.length;
-    }
-  }
-  if (!blocks.length) {
-    throw new EngineError(422, "DOCUMENT_NO_TEXT", "选中的文档没有可用于出题的文字。", "更换文档");
-  }
-
-  const chunks = assembleChunks(blocks, PUBLIC_LIMITS.chunkTokens);
+  const { blocks, chunks } = extractionScope(documents, job.payload.ranges);
   const totalQ = job.payload.target_question_count ?? 12;
   const quotas = distributeQuota(chunks, totalQ);
   job.total = chunks.length;
@@ -1068,7 +1055,14 @@ function finishGeneration(job: StoredJob, quiz: QuizRecordDto) {
 // ---------------------------------------------------------------------------
 
 export async function listDocuments() {
-  return { items: current().documents.map((document) => clone(document.dto)), total: current().documents.length, page: 1, page_size: 50 };
+  const items = current().documents.map(({ dto, blocks }) => ({
+    ...clone(dto),
+    truncated: dto.truncated ?? (dto.preview?.endsWith("（文档较长，仅保留公共体验范围内的文本）")
+      || (dto.media_type === "pdf" && blocks.reduce((sum, b) => sum + b.text.length, 0) >= PUBLIC_LIMITS.maxDocumentChars
+        && (blocks.at(-1)?.page_number ?? 0) < (dto.page_count ?? 0))),
+    material: blocks.map(({ text, locator_label }) => ({ text, locator_label })),
+  }));
+  return { items, total: current().documents.length, page: 1, page_size: 50 };
 }
 
 export function getDocument(id: string): DocumentDto {
@@ -1095,9 +1089,8 @@ async function parseStoredDocument(document: StoredDocument, file: File) {
     document.dto.page_count = result.pageCount;
     document.dto.block_count = result.blocks.length;
     document.dto.parse_status = "ready";
-    document.dto.preview =
-      result.preview +
-      (result.truncated ? "（文档较长，仅保留公共体验范围内的文本）" : "");
+    document.dto.preview = result.preview;
+    document.dto.truncated = result.truncated;
   } catch (error) {
     document.dto.parse_status = "failed";
     document.dto.parse_error =
@@ -1223,6 +1216,14 @@ export function resumeJob(id: string, consentId?: string) {
   }
   if (job.quiz_record_id) ensureIdle(job.quiz_record_id, job.id);
   checkJobAccess(job, consentId);
+  if (job.job_type === "extraction") {
+    const docs = selectedDocuments(job.payload.document_ids ?? []);
+    const plan = extractionScope(docs, job.payload.ranges);
+    if (docs.length !== job.payload.document_ids?.length || plan.full) {
+      throw new EngineError(409, "SCOPE_CHANGED", "无法安全恢复原抽取边界。", "请返回准备页核对范围后重新抽取");
+    }
+    job.payload.ranges = plan.ranges;
+  }
   if (consentId) job.payload.consent_id = consentId;
   job.status = "queued";
   job.error = null;
@@ -1308,11 +1309,8 @@ export function estimate(body: Record<string, unknown>): EstimateDto {
   const config = clampConfig(body.question_config);
   const total = totalQuestions(config);
   const docs = Array.isArray(body.document_ids) ? body.document_ids.map(String) : [];
-  const input = selectedDocuments(docs).reduce(
-    (sum, document) =>
-      sum + document.blocks.reduce((blockSum, block) => blockSum + block.estimated_tokens, 0),
-    0,
-  );
+  const input = docs.length ? extractionScope(selectedDocuments(docs), body.ranges as BlockRanges)
+    .chunks.reduce((sum, chunk) => sum + chunk.tokens, 0) : 0;
   return {
     estimated_input_tokens: Math.round(input * 1.15) + total * 220,
     estimated_output_tokens: total * 420,
@@ -1336,10 +1334,12 @@ export function createExtractionJob(body: Record<string, unknown>) {
   if (selected.length !== documentIds.length || selected.some(doc => doc.dto.parse_status !== "ready")) {
     throw new EngineError(409, "DOCUMENT_NOT_READY", "部分文档尚未就绪。", "请重新选择文档");
   }
+  const { ranges, chunks } = extractionScope(selected, body.ranges as BlockRanges);
   const target = Math.max(1, Math.min(60, Number(body.target_question_count) || 12));
   const active = current().jobs.find(j => j.job_type === "extraction" &&
     ["queued", "running", "interrupted"].includes(j.status) &&
     JSON.stringify(j.payload.document_ids) === JSON.stringify(documentIds) &&
+    JSON.stringify(j.payload.ranges) === JSON.stringify(ranges) &&
     j.payload.profile_fingerprint === byokFingerprint() &&
     j.payload.target_question_count === target && !!j.payload.auto_generate === !!body.auto_generate &&
     JSON.stringify(j.payload.question_config) === JSON.stringify(body.question_config));
@@ -1347,8 +1347,9 @@ export function createExtractionJob(body: Record<string, unknown>) {
   const job = createJob({
     type: "extraction",
     stage: "准备抽取",
-    total: Math.ceil(target / 3),
+    total: chunks.length,
     payload: {
+      ranges,
       document_ids: documentIds,
       consent_id: String(body.consent_id),
       target_question_count: target,
@@ -1459,6 +1460,7 @@ export function createGenerationJob(body: Record<string, unknown>) {
     payload: {
       document_ids: documentIds,
       quiz_record_id: quiz.id,
+      ranges: extraction?.payload.ranges,
       point_ids: points.map(p => p.id),
       question_config: config,
       consent_id: String(body.consent_id),

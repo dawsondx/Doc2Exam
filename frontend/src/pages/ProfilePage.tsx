@@ -183,7 +183,7 @@ export function PublicProfilePage({ close }: { close?: () => void }) {
       const consent = await api.createConsent(PUBLIC_PROFILE_ID);
       setConsentId(consent.id);
       close?.();
-      push({ tone: "success", message: "已确认数据发送范围，可以开始出题" });
+      if (!close) push({ tone: "success", message: "已确认数据发送范围，可以开始出题" });
     } catch (failure) {
       push({ tone: "danger", message: errorText(failure) });
     } finally {

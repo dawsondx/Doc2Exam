@@ -222,3 +222,72 @@ it("无有效抽取结果时有界失败，不能自动生成或把程序摘录�
   expect(caller).toHaveBeenCalledTimes(3);
   expect(state.quizzes).toHaveLength(0);
 });
+
+it("同一材料换范围不复用旧考点，出题与出处逐字相同", async () => {
+  const { body, state } = await automaticInput();
+  const blocks = state.documents[0].blocks;
+  blocks.push(...splitDocxItem("policy", "值班主管交接时必须核对记录并签字。", "docx_paragraph", "段落 2"));
+  const input = (from:number) => ({...body, ranges:{ policy:{ from, to:from } }});
+  const old = input(1);
+  const next = input(2);
+  const calls: AiTask[] = [];
+  engine.configureEngineRuntime({aiCaller:async task => {
+    calls.push(task);
+    if (task.kind === "question") return response(task);
+    if (task.kind !== "extraction") throw new Error("不应发起连接测试");
+    const [block] = task.blocks;
+    return { points: [{ content:block.text, source_block_id:block.id, category:"职责",
+      bloom_level:"remember", eligible_types:["true_false"] }] };
+  }});
+  expect(() => engine.createExtractionJob(input(3))).toThrow("范围");
+  const a = engine.createExtractionJob(old);
+  const b = engine.createExtractionJob(next);
+  expect(b.job_id).not.toBe(a.job_id);
+  engine.cancelJob(a.job_id);
+  await vi.waitFor(() => expect(state.quizzes[0]?.progress?.unreviewed).toBe(1));
+  expect(calls).toHaveLength(3);
+  expect(calls[1]).toMatchObject({ kind:"extraction", blocks:[{id:blocks[1].id,text:blocks[1].text}] });
+  expect(calls[2]).toMatchObject({ kind:"question", block_text:blocks[1].text });
+  expect(state.quizzes[0].questions![0].source).toMatchObject({ locator_label:"段落 2", block_text:blocks[1].text });
+  expect(engine.getJob(b.job_id).ranges).toEqual(next.ranges);
+  expect(engine.estimate(next).estimated_input_tokens).toBeLessThan(engine.estimate(body).estimated_input_tokens);
+});
+
+it("旧任务范围越界时停止恢复，不能把局部段落扩大到全文", async () => {
+  const { state, body } = await automaticInput();
+  const repeated = Array.from({ length:31 }, () => splitDocxItem("policy", "文".repeat(800), "docx_paragraph", "正文")[0]);
+  state.documents[0].blocks = repeated;
+  const caller = vi.fn(() => new Promise<unknown>(() => {}));
+  engine.configureEngineRuntime({ aiCaller:caller });
+  const {job_id} = engine.createExtractionJob(body);
+  const job = state.jobs.find(j => j.id === job_id)!;
+  expect(job.payload.ranges).toEqual({policy:{from:1,to:30}});
+  job.status = "interrupted";
+  delete job.payload.ranges;
+  expect(() => engine.resumeJob(job_id)).toThrow("原抽取边界");
+  expect(caller).toHaveBeenCalledTimes(1);
+});
+
+it("密集短段落只用一组，拒绝越界编号并把合法编号还原到真实来源", async () => {
+  const { state, body } = await automaticInput();
+  const doc = state.documents[0];
+  doc.blocks = Array.from({ length:200 }, (_, i) =>
+    splitDocxItem("policy", i === 199 ? "培训负责人须在活动结束前核对签到表。" :
+      "Training record " + (i+1) + " requires two signatures before filing.",
+      "pdf_page", "第 " + (i+1) + " 页")[0]);
+  const calls: AiTask[] = [];
+  engine.configureEngineRuntime({ aiCaller:async task => {
+    calls.push(task);
+    if (task.kind === "question") return response(task);
+    return { points: ["b201","b200"].map(source_block_id => ({ source_block_id,
+      content:source_block_id === "b200" ? doc.blocks[199].text : "这个编号不存在且不得写入考点池。",
+      bloom_level:"remember", category:"职责", eligible_types:["true_false"] })) };
+  }});
+  const {job_id} = engine.createExtractionJob(body);
+  await vi.waitFor(() => expect(state.quizzes[0]?.progress?.unreviewed).toBe(1));
+  expect(calls).toHaveLength(2);
+  expect(calls[0].kind === "extraction" && calls[0].blocks.at(-1)?.id).toBe("b200");
+  const points = engine.listPoints(job_id).items.filter(p => p.category === "职责");
+  expect(points).toHaveLength(1);
+  expect(points[0]).toMatchObject({source_block_id:doc.blocks[199].id, locator_label:"第 200 页"});
+});

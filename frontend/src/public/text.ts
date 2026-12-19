@@ -34,7 +34,7 @@ export function preSplit(text: string): string[] {
         break;
       }
     }
-    if (cut <= 0) cut = SOFT_LIMIT;
+    if (cut <= 0) cut = /[\uD800-\uDBFF]/.test(window.at(-1)!) ? SOFT_LIMIT - 1 : SOFT_LIMIT;
     pieces.push(rest.slice(0, cut));
     rest = rest.slice(cut);
   }
@@ -77,7 +77,7 @@ export function splitPdfPage(documentId: string, pageText: string, pageNumber: n
   const merged: { text: string; frag: number }[] = [];
   for (const fragment of fragments) {
     const last = merged[merged.length - 1];
-    if (last && last.text.length + fragment.text.length <= SOFT_LIMIT) {
+    if (last && last.text.length + 1 + fragment.text.length <= SOFT_LIMIT) {
       last.text = `${last.text} ${fragment.text}`;
     } else {
       merged.push({ ...fragment });

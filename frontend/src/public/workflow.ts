@@ -1,3 +1,4 @@
+import type { BlockRange, BlockRanges } from "../types/api";
 import { ApiError } from "../api/client";
 import { DEFAULT_CONFIG, type QuestionConfig } from "./model";
 import { types } from "./selection";
@@ -17,7 +18,12 @@ export function readRoute() {
   return { page: ["", "#/prepare"].includes(location.hash) ? "prepare" : "unknown", id: "" };
 }
 
-export interface Draft { ids: string[]; config: QuestionConfig; manual: boolean }
+export function describeRange(range?: BlockRange) {
+  if (!range) return "";
+  return " · 第 " + (range.from === range.to ? range.from : range.from + "–" + range.to) + " 块";
+}
+
+export interface Draft { ids: string[]; ranges?: BlockRanges; config: QuestionConfig; manual: boolean }
 export const blank: Draft = { ids: [], config: DEFAULT_CONFIG, manual: false };
 export function readDraft(): Draft {
   try {

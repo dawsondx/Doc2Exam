@@ -60,8 +60,41 @@
 .doc-row .line { flex-wrap:nowrap }
 .doc-row label { flex:1; min-height:44px }
 .doc-row button { padding:6px }
-.doc-row details, .point details { font-size:13px; margin-left:28px; color:#514e40 }
+.material, .point details { font-size:13px; margin-left:28px; color:#514e40 }
 .atelier summary { color:var(--pine); padding:5px 0; text-decoration:underline; text-underline-offset:4px }
+.material summary { min-height:44px; padding:12px 0 }
+.scope-line, .range-nav, .range-controls { display:flex; align-items:center; gap:10px; flex-wrap:wrap }
+.scope-line span { flex:1; min-width:130px; color:var(--pine) }
+.scope-alert, .scope-line .scope-alert { color:#903521; font-weight:500 }
+.scope-note, .task-material { padding:12px 14px; margin:14px 0; background:#f6f1e6; line-height:1.7 }
+.scope-note { color:#803620 }
+.material button { color:var(--pine); font-weight:500; text-decoration:underline; text-underline-offset:4px }
+.material button:disabled { opacity:.5; text-decoration:none }
+.material button:hover:enabled { background:#e1e8df }
+.range-panel { margin:0 0 12px; padding:14px; background:#f5f6ef; border-radius:6px; color:#413d34 }
+.range-controls label { display:grid; gap:5px; min-width:70px; max-width:120px }
+.range-controls { align-items:end }
+.range-controls input { background:#fffdf7; border:1px solid #bcb19d; padding:8px; min-width:0; width:100%; height:44px; border-radius:5px; font-size:16px }
+.range-controls input[aria-invalid=true] { border-color:var(--red) }
+.range-nav { justify-content:space-between; margin:8px 0; border-block:var(--rule) }
+.range-panel p { font-size:15px; line-height:1.8; margin-top:6px; max-height:28dvh; overflow:auto; white-space:pre-wrap }
+.range-panel .range-nav + .range-nav { border-top:0; margin-top:-8px }
+.range-panel b { font-weight:500 }
+.atelier .prepare-body :is(input, button, summary, [tabindex]) { scroll-margin-block:calc(var(--bar) + 16px) 180px }
+.atelier .prepare-body :focus-visible { outline:2px solid var(--pine); outline-offset:3px }
+@media(max-width:520px) {
+  .material { margin-left:0 }
+  .range-controls label { max-width:92px }
+  .range-controls { justify-content:space-between }
+  .range-nav { font-size:13px }
+  .range-panel { padding:10px }
+  .range-controls, .range-nav { gap:4px }
+  .prepare .launch small { font-size:12px }
+  .prepare .launch > div { width:100% }
+}
+@media(max-height:600px) {
+  .prepare-body .launch { position:static }
+}
 .rule { border-top:var(--rule); margin:24px 0 }
 .doc-row + .rule { border:0 }
 .counts { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:16px; margin:18px 0 }

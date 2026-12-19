@@ -14,7 +14,13 @@ export interface ListEnvelope<T> {
   page_size: number;
 }
 
+export interface BlockRange { from: number; to: number }
+export type BlockRanges = Record<string, BlockRange>;
+
 export interface DocumentDto {
+  /** 仅浏览器版的本机解析结果，不写入准备草稿。 */
+  material?: { text: string; locator_label: string }[];
+  truncated?: boolean;
   id: string;
   original_name: string;
   media_type: "pdf" | "docx";
@@ -41,6 +47,8 @@ export interface SourceBlockSummary {
 export interface JobDto {
   /** 公开版恢复抽取任务时还原当时所选文档与题型。 */
   document_ids?: string[];
+  ranges?: BlockRanges;
+  auto_generate?: boolean;
   generation_id?: string;
   failed_count?: number;
   question_config?: { single_choice: number; true_false: number; fill_blank: number };

@@ -1,6 +1,7 @@
 import type { ExportFileDto } from "../api/endpoints";
 import type {
   AIProfileDto,
+  BlockRanges,
   DocumentDto,
   JobDto,
   KnowledgePointDto,
@@ -69,6 +70,7 @@ export interface QuestionConfig {
 }
 
 export interface JobPayload {
+  ranges?: BlockRanges;
   auto_generate?: boolean;
   generation_id?: string;
   document_ids?: string[];

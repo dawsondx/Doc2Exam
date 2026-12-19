@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import * as api from "../api/endpoints";
 import { Button } from "../components/ui/button";
 import { ConfirmDialog, formatImpactCounts } from "../components/ui/dialog";
@@ -8,8 +8,10 @@ import { isPublicMockAi } from "../demo/mode";
 import { useWorkflow } from "../store";
 import type { DocumentDto, EstimateDto, JobDto, KnowledgePointDto } from "../types/api";
 import { DEFAULT_CONFIG, PUBLIC_LIMITS, totalQuestions, type QuestionConfig } from "./model";
+import { planScope } from "./scope";
+import { MaterialScope } from "./MaterialScope";
 import { coverage, labels, types } from "./selection";
-import { navigate, problem, type Draft } from "./workflow";
+import { describeRange, navigate, problem, type Draft } from "./workflow";
 
 interface Shared {
   documents: DocumentDto[];
@@ -43,7 +45,14 @@ export function Prepare({ draft, setDraft, documents, refreshDocuments, configur
   const [estimate, setEstimate] = useState<EstimateDto>();
   const [remove, setRemove] = useState<{ doc: DocumentDto; impact: Awaited<ReturnType<typeof api.documentDeletionImpact>> }>();
   const { config, ids, manual } = draft;
-  const selected = ids.filter(id => documents.some(d => d.id === id && d.parse_status === "ready"));
+  const chosen = useMemo(() => ids.flatMap(id => documents.filter(d => d.id === id && d.parse_status === "ready")), [ids, documents]);
+  const selected = chosen.map(doc => doc.id);
+  const ordered = [...chosen, ...documents.filter(doc => !selected.includes(doc.id))];
+  const plan = useMemo(() => planScope(chosen.map(doc => ({ id: doc.id, blocks: doc.material ?? [] })), draft.ranges),
+    [chosen, draft.ranges]);
+  const limited = plan.full || chosen.some(doc => doc.truncated)
+    || plan.rows.some((row, i) => row.from > 1 || row.to < chosen[i].block_count);
+  const [estimateError, setEstimateError] = useState("");
   const parsing = documents.some(d => ["pending","running"].includes(d.parse_status));
   useEffect(() => {
     if (!parsing) return;
@@ -52,11 +61,14 @@ export function Prepare({ draft, setDraft, documents, refreshDocuments, configur
   }, [parsing, refreshDocuments]);
   useEffect(() => {
     let alive = true;
-    void api.estimate({ document_ids: ids, question_config: config }).then(result => {
-      if (alive) setEstimate(result);
-    }).catch(() => setEstimate(undefined));
+    void api.estimate({ document_ids: plan.blocked ? [] : Object.keys(plan.ranges), ranges: plan.ranges, question_config: config })
+      .then(result => {
+        if (alive) { setEstimate(result); setEstimateError(""); }
+      }).catch(e => {
+        if (alive) { setEstimate(undefined); setEstimateError(problem(e)); }
+      });
     return () => { alive = false; };
-  }, [ids, config, documents]);
+  }, [plan, config]);
 
   async function run(fn: () => Promise<void>) {
     if (busy) return;
@@ -76,7 +88,7 @@ export function Prepare({ draft, setDraft, documents, refreshDocuments, configur
     if (!authorized) return configure();
     void run(async () => {
       const result = await api.createExtractionJob({
-        document_ids: selected, question_config: config, consent_id: consentId,
+        document_ids: selected, ranges: plan.ranges, question_config: config, consent_id: consentId,
         target_question_count: totalQuestions(config), auto_generate: !manual,
       });
       navigate("task/" + result.job_id);
@@ -85,7 +97,7 @@ export function Prepare({ draft, setDraft, documents, refreshDocuments, configur
   return <div className="prepare-body">
     <h1>准备出卷</h1>
     <div className="paper">
-      <div className="line"><h2>出题材料</h2><small>已选 {selected.length} 份</small></div>
+      <div className="line"><h2 id="materials" tabIndex={-1}>出题材料</h2><small>已选 {selected.length} 份</small></div>
       <input ref={input} type="file" hidden multiple accept=".pdf,.docx" onChange={e => {
         upload(Array.from(e.target.files ?? [])); e.target.value = "";
       }} />
@@ -94,37 +106,48 @@ export function Prepare({ draft, setDraft, documents, refreshDocuments, configur
         <Icon name="upload" size={23} /><b>选择文档或拖到这里</b>
         <small>文字版 PDF / DOCX · 每次最多 3 份 · 单份 15 MB</small>
       </button>
-      {documents.map(doc => <div key={doc.id} className="doc-row">
+      {plan.full && <p className="scope-note">每次最多抽取 24,000 字符，只取完整文本块。{chosen.length > 1
+        ? "按下方顺序抽取。可缩小前一份范围，或让后面的材料优先。"
+        : "可调整起始块，改用后面的内容。"}</p>}
+      {ordered.map((doc, index) => <div key={doc.id} className="doc-row">
         <div className="line">
           <label><input type="checkbox" aria-label={doc.original_name + " 用于出题"}
             checked={selected.includes(doc.id)} disabled={doc.parse_status !== "ready" || busy}
-            onChange={e => setDraft({ ...draft, ids: e.target.checked ? [...ids, doc.id] : ids.filter(x => x !== doc.id) })} />
+            onChange={e => {
+              const checked = e.target.checked;
+              setDraft(d => ({ ...d, ids: checked ? [...d.ids, doc.id] : d.ids.filter(x => x !== doc.id) }));
+            }} />
             {doc.original_name}</label>
           <Button variant="ghost" aria-label={"删除文档 " + doc.original_name} disabled={busy || parsing}
             onClick={() => void run(async () => setRemove({ doc, impact: await api.documentDeletionImpact(doc.id) }))}>
             <Icon name="trash" size={15} /></Button>
         </div>
-        {doc.parse_status === "ready" ? <details>
-          <summary>{doc.page_count ? doc.page_count + " 页 · " : ""}{doc.block_count} 个文本块 · 预览原文</summary>
-          <p>{doc.preview}</p></details> : <small role="status">{doc.parse_error || "正在解析…"}</small>}
+        {doc.parse_status === "ready" ? <MaterialScope doc={doc} row={plan.rows[index]} busy={busy}
+          change={range => setDraft(d => ({ ...d, ranges: { ...d.ranges, [doc.id]: range } }))}
+          promote={plan.full && index > 0 && index < chosen.length ? () => {
+            setDraft(d => ({ ...d, ids: [doc.id, ...d.ids.filter(id => id !== doc.id)] }));
+            document.getElementById("materials")?.focus();
+          } : undefined} /> : <small role="status">{doc.parse_error || "正在解析…"}</small>}
       </div>)}
       <div className="rule" />
-      <Counts config={config} change={value => setDraft({ ...draft, config: value })} />
+      <Counts config={config} change={value => setDraft(d => ({ ...d, config: value }))} />
       <label className="manual"><input type="checkbox" checked={manual}
-        onChange={e => setDraft({ ...draft, manual: e.target.checked })} />先审考点
+        onChange={e => { const manual = e.target.checked; setDraft(d => ({ ...d, manual })); }} />先审考点
         <small>{manual ? "勾选考点后再生成" : "默认自动优选考点，生成后逐题审校"}</small></label>
-      {error && <p role="alert" className="warning">{error}</p>}
+      {(error || estimateError) && <p role="alert" className="warning">{error || estimateError}</p>}
       <div className="launch">
-        <div>{!selected.length ? <p>请至少勾选 1 份文档</p> :
-          <p>{estimate && valid(config) && `预计输入 ${estimate.estimated_input_tokens} / 输出 ${estimate.estimated_output_tokens} tokens`}</p>}
+        <div aria-live="polite">{!selected.length ? <p>请至少勾选 1 份文档</p> :
+          plan.blocked ? <p className="scope-alert">有材料未纳入，请调整范围或取消勾选。</p> :
+          <><p className={limited ? "scope-alert" : ""}>{limited ? "仅用部分内容" : "本次抽取"} · {selected.length} 份 · {plan.total.toLocaleString("zh-CN")} 字符</p>
+          <small>{estimate && valid(config) && `预计输入 ${estimate.estimated_input_tokens} / 输出 ${estimate.estimated_output_tokens} tokens`}</small><br /></>}
           <small>{authorized ? (isPublicMockAi ? "本地模拟 · 不产生费用" : profiles[0]?.model + " · 已授权") : "先配置 AI 并确认发送范围，已填内容会保留。"}</small>
         </div>
-        <Button loading={busy} disabled={authorized && (!selected.length || parsing || !valid(config))} onClick={start}>
+        <Button loading={busy} disabled={authorized && (!selected.length || plan.blocked || !!estimateError || parsing || !valid(config))} onClick={start}>
           {!authorized ? "配置 AI 服务" : manual ? "抽取考点" : "一键出卷"}<Icon name="arrowRight" size={16} />
         </Button>
       </div>
     </div>
-    <p className="footnote">在此浏览器解析和保存，最多抽取前 24,000 字符。{isPublicMockAi ? "测试模式仅使用本地模拟数据。" : "任务文本直发所选服务商，费用由你的账户结算。"}</p>
+    <p className="footnote">在此浏览器解析和保存，每次最多抽取 24,000 字符。{isPublicMockAi ? "测试模式仅使用本地模拟数据。" : "任务文本直发所选服务商，费用由你的账户结算。"}</p>
     <ConfirmDialog open={!!remove} title={remove?.impact.can_delete ? "删除文档" : "文档仍有引用"}
       description={remove && <p>{remove.doc.original_name} · {remove.impact.message} {formatImpactCounts(remove.impact.counts)}</p>}
       showConfirm={remove?.impact.can_delete} confirmLabel="确认删除" loading={busy}
@@ -192,6 +215,7 @@ export function Task({ id, documents, setDraft, authorized, configure }: Shared 
   const name = (id: string) => documents.find(d => d.id === id)?.original_name;
   const back = () => {
     if (job?.job_type === "extraction") setDraft(d => ({ ...d, ids: job.document_ids ?? d.ids,
+      ranges: job.ranges ?? {}, manual: job.auto_generate === undefined ? d.manual : !job.auto_generate,
       config: job.status === "completed" ? config : job.question_config ?? d.config }));
     navigate("prepare");
   };
@@ -199,11 +223,15 @@ export function Task({ id, documents, setDraft, authorized, configure }: Shared 
     <h1>{job?.status === "completed" ? "选择考点" : job?.quiz_record_id ? "生成题目" : "抽取考点"}</h1>
     <div className="paper">
       {error && <p className="warning" role="alert">{error}</p>}
+      {job?.document_ids && <div className="task-material">{job.document_ids.map(i => {
+        const range = job.ranges?.[i];
+        return <p key={i}>{name(i)}{describeRange(range)}
+          {job.status === "completed" && " · " + points.filter(p => p.document_id === i).length + " 个考点"}</p>;
+      })}</div>}
       {job?.status !== "completed" ? <>
         {job && <div role="status">
           <h2>{job.status === "interrupted" ? "任务已中断" : job.stage}</h2>
           <p>{job.error?.message}</p>
-          <small>{job.document_ids?.map(name).join("、")}</small>
           {job.status === "interrupted" && <p>继续后仅处理未完成部分。请使用原服务和模型。</p>}
           <p className="my-3">已处理 {job.current} / {job.total}{job.failed_count ? " · 失败 " + job.failed_count : ""}</p>
           <Progress value={100 * job.current / Math.max(1, job.total)} label="任务进度" />

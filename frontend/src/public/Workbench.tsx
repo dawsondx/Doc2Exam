@@ -12,7 +12,7 @@ import type { DocumentDto, JobDto, QuizRecordDto } from "../types/api";
 import { PUBLIC_PROFILE_ID } from "./model";
 import { Prepare, Task } from "./Prepare";
 import { Publish } from "./Publish";
-import { blank, navigate, problem, readDraft, readRoute } from "./workflow";
+import { describeRange, blank, navigate, problem, readDraft, readRoute } from "./workflow";
 import "./workbench.css";
 
 function Settings({ close }: { close: () => void }) {
@@ -115,12 +115,15 @@ export function Workbench() {
       {recent.length > 0 && <><h3>进行中</h3>{recent.map(job =>
         <button className="shelf-item" key={job.id} onClick={() => open("task/" + job.id)}>
           {job.status === "completed" ? "选择考点" : job.status === "interrupted" ? "任务中断" : job.stage}
-          <small>{documents.find(d => d.id === job.document_id)?.original_name ||
-            history.find(q => q.id === job.quiz_record_id)?.documents?.[0]}</small>
+          <small>{job.document_ids?.map(i => {
+            const range = job.ranges?.[i];
+            return (documents.find(d => d.id === i)?.original_name ?? "") +
+              describeRange(range);
+          }).join("、") || history.find(q => q.id === job.quiz_record_id)?.documents?.[0]}</small>
         </button>)}</>}
       <h3>文档 <span>{documents.length}</span></h3>
       {documents.map(doc => <button className="shelf-item" key={doc.id} onClick={() => {
-        setDraft(d => ({ ...d, ids: doc.parse_status === "ready" ? [doc.id] : [] }));
+        if (doc.parse_status === "ready") setDraft(d => ({ ...d, ids: [doc.id] }));
         open("prepare");
       }}><span><Icon name="file" size={15} />{doc.original_name}</span></button>)}
       <h3>历史试卷 <span>{history.length}</span></h3>

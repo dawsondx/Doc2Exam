@@ -760,7 +760,10 @@ async function requestProvider(
 }
 
 export async function callAi(task: AiTask, beforeSend?: () => void): Promise<unknown> {
-  if (isPublicMockAi) return runMockAi(task);
+  if (isPublicMockAi) {
+    buildPrompt(task);
+    return runMockAi(task);
+  }
 
   const settings = getByokSettings();
   const key = getKey(settings);

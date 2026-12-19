@@ -31,7 +31,6 @@ function capBlocks(blocks: SourceBlock[]): { blocks: SourceBlock[]; truncated: b
     }
     const remaining = PUBLIC_LIMITS.maxDocumentChars - chars;
     if (block.text.length > remaining) {
-      kept.push({ ...block, text: block.text.slice(0, remaining) });
       truncated = true;
       break;
     }
@@ -56,16 +55,15 @@ async function extractPdf(documentId: string, buffer: ArrayBuffer): Promise<Pars
 
   try {
     const totalPages = document.numPages;
-    if (totalPages > PUBLIC_LIMITS.maxPdfPages) {
-      // 超出公共体验上限时只解析前 200 页，并在界面上说明。
-    }
     const pageLimit = Math.min(totalPages, PUBLIC_LIMITS.maxPdfPages);
     const blocks: SourceBlock[] = [];
     let lowTextPages = 0;
     let emptyPages = 0;
+    let pagesRead = 0;
 
     for (let pageNumber = 1; pageNumber <= pageLimit; pageNumber += 1) {
       const page = await document.getPage(pageNumber);
+      pagesRead = pageNumber;
       const content = await page.getTextContent();
       const lines: string[] = [];
       let line = "";
@@ -108,7 +106,7 @@ async function extractPdf(documentId: string, buffer: ArrayBuffer): Promise<Pars
     return {
       blocks: capped.blocks,
       pageCount: totalPages,
-      truncated: capped.truncated || totalPages > pageLimit,
+      truncated: capped.truncated || totalPages > pagesRead,
       preview: capped.blocks.map((block) => block.text).join(" ").slice(0, 300),
     };
   } finally {
