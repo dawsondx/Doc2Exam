@@ -209,7 +209,10 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         }
 
         const extractionJobs = jobData.items.filter((job) => job.job_type === "extraction");
+        const activeExtraction = extractionJobs.find((job) =>
+          ["queued", "running", "interrupted"].includes(job.status));
         for (const extractionJob of extractionJobs) {
+          if (activeExtraction) break;
           try {
             const pointData = await api.listPoints(extractionJob.id);
             if (pointData.items.length) {
@@ -230,6 +233,11 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         if (latestGeneration && ["queued", "running", "interrupted"].includes(latestGeneration.status)) {
           setGenerationJobId(latestGeneration.id);
           setStep(5);
+        } else if (activeExtraction) {
+          if (activeExtraction.question_config) setQuestionConfig(activeExtraction.question_config);
+          if (activeExtraction.document_ids) setSelectedDocumentIds(activeExtraction.document_ids);
+          setExtractionJobId(activeExtraction.id);
+          setStep(3);
         } else if (quizDetail) {
           setStep(quizDetail.status === "draft" ? 6 : 7);
         }
@@ -255,22 +263,24 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const maxUnlocked = useMemo(() => {
-    // 步骤解锁条件:前置步骤的硬性条件满足后才可进入(规格 14.1)
+    // 步骤解锁条件:前置步骤的硬性条件满足后才可进入(规格 14.1 / v2.0)
     // 已存在试卷时允许直接回看复核和历史,不再要求本次会话重走授权与抽取。
     if (quizRecordId && quiz) return 7;
     // 创建生成任务时试卷 ID 会先于详情返回,此时也必须允许任务完成后进入复核。
     if (quizRecordId) return 6;
-    let unlocked = 0;
-    if (documents.some((d) => d.parse_status === "ready")) unlocked = 1;
+    // v2.0: 解除「必须先上传解析完文档才能点击 AI 配置」的死锁，允许首访用户直接打开 AI 配置。
+    let unlocked = 1;
+    const hasReadySelectedDoc = documents.some(
+      (d) => d.parse_status === "ready" && selectedDocumentIds.includes(d.id),
+    );
     const profile = profiles.find((p) => p.id === activeProfileId);
-    if (unlocked >= 1 && profile?.compatible && consentId) unlocked = 2;
-    if (unlocked >= 2) unlocked = 3; // 配置题目总是可达
+    if (hasReadySelectedDoc && profile?.compatible && consentId) unlocked = 3;
     if (unlocked >= 3 && extractionJobId) unlocked = 4;
     const selectedPoints = points.filter((p) => p.selected);
     const total = questionConfig.single_choice + questionConfig.true_false + questionConfig.fill_blank;
     if (unlocked >= 4 && selectedPoints.length >= total) unlocked = 5;
     return unlocked;
-  }, [documents, profiles, activeProfileId, consentId, extractionJobId, points, questionConfig, quizRecordId, quiz]);
+  }, [documents, selectedDocumentIds, profiles, activeProfileId, consentId, extractionJobId, points, questionConfig, quizRecordId, quiz]);
 
   const goto = useCallback(
     (index: number) => {

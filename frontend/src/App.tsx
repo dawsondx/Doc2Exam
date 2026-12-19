@@ -1,6 +1,8 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { AppShell } from "./components/AppShell";
-import { ToastProvider } from "./components/ui/toast";
+import { resumeJob } from "./api/endpoints";
+import { ApiError } from "./api/client";
+import { ToastProvider, useToast } from "./components/ui/toast";
 import { isDemoMode, isPublicMode } from "./demo/mode";
 import { Icon } from "./components/ui/icons";
 import { WorkflowProvider, useWorkflow } from "./store";
@@ -99,23 +101,29 @@ function PublicNotice() {
 }
 
 function InterruptedBanner() {
-  const { activeJobs, refreshJobs } = useWorkflow();
+  const { activeJobs, refreshJobs, setExtractionJobId, setGenerationJobId, goto,
+    step, extractionJobId, generationJobId, consentId } = useWorkflow();
+  const { push } = useToast();
+  const interrupted = activeJobs.filter((job) =>
+    job.status === "interrupted" &&
+    !(step === 3 && job.id === extractionJobId) &&
+    !(step === 5 && job.id === generationJobId),
+  );
   const [busy, setBusy] = useState<string | null>(null);
 
   useEffect(() => {
     void refreshJobs();
   }, [refreshJobs]);
 
-  if (!activeJobs.some((j) => j.status === "interrupted")) return null;
+  if (!interrupted.length) return null;
   return (
     <div className="mb-6 border-l-2 border-[var(--color-warning)] bg-[#f7f0e1] px-4 py-3 text-[length:var(--text-sm)]">
       <p className="flex items-center gap-2 text-[var(--color-warning)]">
         <Icon name="alert" size={16} />
-        有 {activeJobs.filter((j) => j.status === "interrupted").length} 个任务上次被程序退出中断，已完成部分已保存。
+        有 {interrupted.length} 个任务上次被程序退出中断，已完成部分已保存。
       </p>
       <div className="mt-2 flex flex-wrap gap-2">
-        {activeJobs
-          .filter((j) => j.status === "interrupted")
+        {interrupted
           .map((job) => (
             <button
               key={job.id}
@@ -124,11 +132,18 @@ function InterruptedBanner() {
               onClick={async () => {
                 setBusy(job.id);
                 try {
-                  const response = await fetch(`/api/jobs/${job.id}/resume`, { method: "POST" });
-                  if (!response.ok) throw new Error();
+                  await resumeJob(job.id, job.job_type === "parse" ? undefined : consentId ?? undefined);
                   await refreshJobs();
-                } catch {
-                  /* 中断的 AI 任务可能需要重新确认,进入对应页面处理 */
+                  if (job.job_type === "extraction") {
+                    setExtractionJobId(job.id);
+                    goto(3);
+                  } else if (job.job_type === "generation") {
+                    setGenerationJobId(job.id);
+                    goto(5);
+                  }
+                } catch (error) {
+                  push({ tone: "danger", message: error instanceof ApiError
+                    ? error.message + " " + error.action : "继续任务失败，请检查配置后重试" });
                 } finally {
                   setBusy(null);
                 }

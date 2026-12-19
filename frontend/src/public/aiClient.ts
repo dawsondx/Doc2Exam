@@ -1,6 +1,7 @@
 import { isPublicMockAi } from "../demo/mode";
 import {
   EngineError,
+  PUBLIC_LIMITS,
   nowIso,
   type AiTask,
   type PublicAiSummary,
@@ -100,6 +101,7 @@ export interface ByokSettings {
   base_url: string;
   model: string;
   remember: boolean;
+  concurrency?: number;
 }
 
 export interface ByokStatus extends ByokSettings {
@@ -152,6 +154,12 @@ function writeStorage(remember: boolean, key: string, value: string | null) {
   }
 }
 
+function clampConcurrency(value: unknown): number {
+  const parsed = Math.floor(Number(value));
+  if (!Number.isFinite(parsed) || parsed < 1) return PUBLIC_LIMITS.defaultConcurrency;
+  return Math.min(PUBLIC_LIMITS.maxConcurrency, parsed);
+}
+
 function defaultSettings(): ByokSettings {
   return {
     preset: DEFAULT_PRESET.id,
@@ -159,6 +167,7 @@ function defaultSettings(): ByokSettings {
     base_url: DEFAULT_PRESET.base_url,
     model: DEFAULT_PRESET.model,
     remember: false,
+    concurrency: PUBLIC_LIMITS.defaultConcurrency,
   };
 }
 
@@ -179,6 +188,7 @@ export function getByokSettings(): ByokSettings {
       base_url: typeof parsed.base_url === "string" ? parsed.base_url : "",
       model: typeof parsed.model === "string" ? parsed.model : "",
       remember: Boolean(parsed.remember),
+      concurrency: clampConcurrency(parsed.concurrency),
     };
   } catch {
     return defaultSettings();
@@ -272,6 +282,7 @@ export function getByokSummary(): PublicAiSummary {
   const status = getByokStatus();
   return {
     provider_label: status.provider_label,
+    concurrency: status.concurrency,
     base_url: status.base_url,
     model: status.model,
     ready: status.ready,
@@ -325,6 +336,7 @@ export function saveByokConfig(input: ByokInput): ByokStatus {
     base_url,
     model,
     remember: Boolean(input.remember),
+    concurrency: clampConcurrency(input.concurrency ?? previous.concurrency),
   };
   memorySettings = settings;
   memoryKey = api_key;
@@ -367,6 +379,22 @@ interface RawResponse {
   status: number;
   body: unknown;
   text: string;
+  retryAfterMs?: number;
+}
+
+function parseRetryAfterMs(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const trimmed = header.trim();
+  if (!trimmed) return undefined;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(30_000, Math.round(seconds * 1000));
+  }
+  const timestamp = Date.parse(trimmed);
+  if (!Number.isNaN(timestamp)) {
+    return Math.min(30_000, Math.max(0, timestamp - Date.now()));
+  }
+  return undefined;
 }
 
 function isTimeout(error: unknown): boolean {
@@ -410,7 +438,13 @@ async function request(url: string, init: RequestInit, timeoutMs: number): Promi
       body = null;
     }
   }
-  return { ok: response.ok, status: response.status, body, text };
+  return {
+    ok: response.ok,
+    status: response.status,
+    body,
+    text,
+    retryAfterMs: parseRetryAfterMs(response.headers.get("retry-after")),
+  };
 }
 
 function providerMessage(body: unknown, fallback: string): string {
@@ -434,7 +468,13 @@ function redact(value: string, key: string): string {
   return trimmed.split(key).join("[已隐藏]");
 }
 
-function httpError(status: number, body: unknown, text: string, key: string): EngineError {
+function httpError(
+  status: number,
+  body: unknown,
+  text: string,
+  key: string,
+  retryAfterMs?: number,
+): EngineError {
   const detail = redact(providerMessage(body, text.slice(0, 240)), key);
   if (status === 401 || status === 403) {
     return new EngineError(
@@ -458,14 +498,15 @@ function httpError(status: number, body: unknown, text: string, key: string): En
       "AI_UPSTREAM_BUSY",
       "服务商限流或账户余额不足。",
       "稍后重试，或检查服务商账户余额。",
+      retryAfterMs,
     );
   }
-  if (status >= 500) {
-    return new EngineError(502, "AI_UPSTREAM_FAILED", "服务商暂时不可用。", "稍后重试");
+  if (status >= 500 || status === 408) {
+    return new EngineError(502, "AI_UPSTREAM_FAILED", "服务商暂时不可用。", "稍后重试", retryAfterMs);
   }
   return new EngineError(
-    status === 400 ? 400 : 502,
-    status === 400 ? "AI_BAD_REQUEST" : "AI_UPSTREAM_FAILED",
+    status,
+    "AI_BAD_REQUEST",
     detail ? `服务商拒绝了请求：${detail}` : "服务商拒绝了请求。",
     "检查模型名称、接口地址与账户额度。",
   );
@@ -516,6 +557,7 @@ async function callOpenAi(
   settings: ByokSettings,
   key: string,
   built: BuiltPrompt,
+  beforeSend?: () => void,
 ): Promise<ProviderResult> {
   const url = chatUrl(settings.base_url);
   let maxField: "max_tokens" | "max_completion_tokens" = "max_tokens";
@@ -533,6 +575,7 @@ async function callOpenAi(
     };
     if (jsonMode) payload.response_format = { type: "json_object" };
 
+    beforeSend?.();
     const response = await request(
       url,
       {
@@ -573,7 +616,7 @@ async function callOpenAi(
         continue;
       }
     }
-    throw httpError(response.status, response.body, response.text, key);
+    throw httpError(response.status, response.body, response.text, key, response.retryAfterMs);
   }
   throw new EngineError(502, "AI_UPSTREAM_FAILED", "服务商多次拒绝了请求参数。", "更换模型或改用中转站");
 }
@@ -603,7 +646,7 @@ async function callAnthropic(
     },
     built.kind === "probe" ? 30_000 : 150_000,
   );
-  if (!response.ok) throw httpError(response.status, response.body, response.text, key);
+  if (!response.ok) throw httpError(response.status, response.body, response.text, key, response.retryAfterMs);
   const body = response.body as {
     content?: { type?: string; text?: unknown }[];
     usage?: Record<string, unknown>;
@@ -647,7 +690,7 @@ async function callGemini(
     },
     built.kind === "probe" ? 30_000 : 150_000,
   );
-  if (!response.ok) throw httpError(response.status, response.body, response.text, key);
+  if (!response.ok) throw httpError(response.status, response.body, response.text, key, response.retryAfterMs);
   const body = response.body as {
     candidates?: { content?: { parts?: { text?: unknown; thought?: boolean }[] } }[];
     usageMetadata?: Record<string, unknown>;
@@ -681,26 +724,42 @@ const RETRYABLE_AI_CODES = new Set([
   "AI_TIMEOUT",
 ]);
 
+function backoffDelayMs(attempt: number, retryAfterMs?: number): number {
+  if (retryAfterMs !== undefined && retryAfterMs >= 0) {
+    return Math.min(30_000, retryAfterMs);
+  }
+  const base = 1_000 * 2 ** attempt;
+  const jitter = Math.floor(Math.random() * 250);
+  return Math.min(30_000, base + jitter);
+}
+
 async function requestProvider(
   settings: ByokSettings,
   key: string,
   built: BuiltPrompt,
+  beforeSend?: () => void,
 ): Promise<ProviderResult> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
+      beforeSend?.();
       if (settings.protocol === "anthropic") return await callAnthropic(settings, key, built);
       if (settings.protocol === "gemini") return await callGemini(settings, key, built);
-      return await callOpenAi(settings, key, built);
+      return await callOpenAi(settings, key, built, beforeSend);
     } catch (error) {
       const retryable = error instanceof EngineError && RETRYABLE_AI_CODES.has(error.code);
-      if (!retryable || attempt === 2) throw error;
-      await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 1_000 : 2_500));
+      // 出题由并发池统一退避，避免两层重试相乘或取消后仍发起请求。
+      if (built.kind === "question" || !retryable || attempt === 2) throw error;
+      const waitMs = backoffDelayMs(
+        attempt,
+        error instanceof EngineError ? error.retryAfterMs : undefined,
+      );
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
     }
   }
   throw new EngineError(502, "AI_UPSTREAM_FAILED", "AI 请求失败。", "稍后重试");
 }
 
-export async function callAi(task: AiTask): Promise<unknown> {
+export async function callAi(task: AiTask, beforeSend?: () => void): Promise<unknown> {
   if (isPublicMockAi) return runMockAi(task);
 
   const settings = getByokSettings();
@@ -726,7 +785,7 @@ export async function callAi(task: AiTask): Promise<unknown> {
   const built = buildPrompt(task);
   let result: ProviderResult;
   try {
-    result = await requestProvider(settings, key, built);
+    result = await requestProvider(settings, key, built, beforeSend);
   } catch (error) {
     if (task.kind === "probe") {
       recordProbe(fingerprint, error instanceof EngineError ? error.message : "测试失败");

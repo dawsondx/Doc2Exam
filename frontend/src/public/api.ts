@@ -79,7 +79,9 @@ async function handle(url: URL, method: string, init: RequestInit): Promise<Resp
   const jobAction = path.match(/^\/api\/jobs\/([^/]+)\/(cancel|resume)$/);
   if (jobAction) {
     return json(
-      jobAction[2] === "cancel" ? engine.cancelJob(jobAction[1]) : engine.resumeJob(jobAction[1]),
+      jobAction[2] === "cancel"
+        ? engine.cancelJob(jobAction[1])
+        : engine.resumeJob(jobAction[1], typeof body.consent_id === "string" ? body.consent_id : undefined),
     );
   }
   const jobMatch = path.match(/^\/api\/jobs\/([^/]+)$/);
@@ -138,7 +140,10 @@ async function handle(url: URL, method: string, init: RequestInit): Promise<Resp
   const quizExports = path.match(/^\/api\/quiz-records\/([^/]+)\/exports$/);
   if (quizExports) {
     if (method === "GET") return json(await engine.listExports(quizExports[1]));
-    if (method === "POST") return json(await engine.createExports(quizExports[1]));
+    if (method === "POST") {
+      const title = typeof body.title === "string" ? body.title : undefined;
+      return json(await engine.createExports(quizExports[1], title ? { title } : undefined));
+    }
   }
   const bulkReview = path.match(/^\/api\/quiz-records\/([^/]+)\/reviews\/bulk$/);
   if (bulkReview && method === "POST") {

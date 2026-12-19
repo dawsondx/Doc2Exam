@@ -12,7 +12,7 @@ export interface UseJobEventsResult {
  * 订阅任务 SSE:原生 EventSource(仅 GET),断线自动重连并用
  * Last-Event-ID 续传(由浏览器与后端共同保证)。
  */
-export function useJobEvents(jobId: string | null): UseJobEventsResult {
+export function useJobEvents(jobId: string | null, restart = 0): UseJobEventsResult {
   const [connected, setConnected] = useState(false);
   const [events, setEvents] = useState<JobEventPayload[]>([]);
 
@@ -66,7 +66,7 @@ export function useJobEvents(jobId: string | null): UseJobEventsResult {
       source.close();
       setConnected(false);
     };
-  }, [jobId]);
+  }, [jobId, restart]);
 
   return { connected, events, lastEvent: events[events.length - 1] ?? null };
 }

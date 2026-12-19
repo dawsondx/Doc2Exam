@@ -19,13 +19,13 @@ const STATUS_LABELS: Record<string, string> = {
 
 const ERROR_HINTS: Record<string, string> = {
   AI_KEY_INVALID: "请返回 AI 配置，检查 Key、账户权限与浏览器直连支持。",
-  AI_UPSTREAM_BUSY: "等待约 1 分钟后从断点重试，或检查账户余额。",
-  AI_UPSTREAM_FAILED: "稍后从断点重试；若持续失败，请查看服务商状态。",
-  AI_NETWORK: "浏览器无法连接服务商，请检查网络、base_url 与跨域设置。",
+  AI_UPSTREAM_BUSY: "等待约 1 分钟后重新抽取，或检查账户余额。",
+  AI_UPSTREAM_FAILED: "稍后重新抽取；若持续失败，请查看服务商状态。",
+  AI_NETWORK: "浏览器无法连接服务商，请检查网络、服务地址与跨域设置。",
   AI_TIMEOUT: "服务商响应超时，可重试或减少文档范围。",
-  AI_INVALID_RESPONSE: "模型返回格式不符合要求，将从失败的文本块继续。",
+  AI_INVALID_RESPONSE: "模型返回格式不符合要求，请重新抽取。",
   AI_BAD_REQUEST: "服务商拒绝了请求，请检查模型名称与账户额度。",
-  AI_ENDPOINT_NOT_FOUND: "接口地址或模型不存在，请检查 base_url 与模型名称。",
+  AI_ENDPOINT_NOT_FOUND: "接口地址或模型不存在，请检查服务地址与模型名称。",
 };
 
 export function ExtractPage() {
@@ -36,29 +36,40 @@ export function ExtractPage() {
   const { push } = useToast();
   const [starting, setStarting] = useState(false);
   const [retrying, setRetrying] = useState(false);
-  const [jobId, setJobId] = useState<string | null>(extractionJobId);
+  const [pollNonce, setPollNonce] = useState(0);
+  const jobId = extractionJobId;
   const [job, setJob] = useState<JobDto | null>(null);
-  const { connected, events } = useJobEvents(jobId);
+  const { connected, events } = useJobEvents(jobId, pollNonce);
 
   useEffect(() => {
-    if (!jobId || (job && TERMINAL.includes(job.status))) return;
-    const timer = window.setInterval(() => {
-      api.getJob(jobId)
+    if (!jobId) return;
+    let alive = true;
+    let timer: number | undefined;
+    const poll = () => {
+      void api.getJob(jobId)
         .then((nextJob) => {
+          if (!alive) return;
           setJob(nextJob);
           if (nextJob.status === "completed") {
             void refreshPoints(nextJob.id);
             push({ tone: "success", message: "考点抽取完成,进入下一步选择考点" });
           }
           if (TERMINAL.includes(nextJob.status)) {
-            setExtractionJobId(nextJob.id);
             void refreshJobs();
+            return;
           }
+          timer = window.setTimeout(poll, 800);
         })
-        .catch(() => undefined);
-    }, 800);
-    return () => clearInterval(timer);
-  }, [jobId, job, refreshPoints, setExtractionJobId, refreshJobs, push]);
+        .catch(() => {
+          if (alive) timer = window.setTimeout(poll, 800);
+        });
+    };
+    poll();
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [jobId, pollNonce, refreshPoints, refreshJobs, push]);
 
   const latest = events[events.length - 1];
   const current = job?.current ?? latest?.current ?? null;
@@ -75,15 +86,15 @@ export function ExtractPage() {
   async function start() {
     if (!activeProfileId || !consentId || !selectedDocumentIds.length) return;
     setStarting(true);
-    setJob(null);
     try {
       const result = await api.createExtractionJob({
         document_ids: selectedDocumentIds,
         ai_profile_id: activeProfileId,
         consent_id: consentId,
         target_question_count: targetQuestions,
+        ...(isPublicMode ? { question_config: questionConfig } : {}),
       });
-      setJobId(result.job_id);
+      setJob(null);
       setExtractionJobId(result.job_id);
     } catch (error) {
       push({
@@ -105,13 +116,15 @@ export function ExtractPage() {
     if (!jobId) return;
     setRetrying(true);
     try {
-      await api.resumeJob(jobId);
+      await api.resumeJob(jobId, consentId ?? undefined);
       setJob(null);
+      setPollNonce((n) => n + 1);
+      void refreshJobs();
       push({ tone: "info", message: "已从断点继续抽取" });
     } catch (error) {
       push({
         tone: "danger",
-        message: error instanceof ApiError ? error.message : "重试失败,请稍后再试",
+        message: error instanceof ApiError ? `${error.message}(${error.action})` : "继续任务失败,请稍后再试",
       });
     } finally {
       setRetrying(false);
@@ -240,14 +253,11 @@ export function ExtractPage() {
               <p>
                 {job?.status === "cancelled"
                   ? `已保留前 ${current ?? 0} 组候选。`
-                  : `已保留前 ${current ?? 0} 组候选，可从断点继续。`}
+                  : `已保留前 ${current ?? 0} 组候选，请重新抽取。`}
               </p>
               {job?.error && (
                 <p className="mt-1">
                   原因：{job.error.message}
-                  <span className="ml-1.5 font-[family-name:var(--font-outlier)] text-[10px] tracking-[0.08em] text-[var(--color-muted)]">
-                    {job.error.code}
-                  </span>
                 </p>
               )}
               {job?.error && ERROR_HINTS[job.error.code] && (
@@ -260,13 +270,14 @@ export function ExtractPage() {
               <Button variant="danger" onClick={() => void cancel()}>取消任务</Button>
             )}
             {job?.status === "failed" && job.job_type === "extraction" && (
-              <Button loading={retrying} onClick={() => void resume()}>
+              <Button loading={starting} onClick={() => void start()}>
                 <Icon name="refresh" size={16} />
                 从断点重试
               </Button>
             )}
             {job?.status === "interrupted" && (
-              <Button onClick={() => void api.resumeJob(jobId).catch(() => undefined)}>
+              <Button loading={retrying} onClick={() => void resume()}>
+                <Icon name="refresh" size={16} />
                 继续任务
               </Button>
             )}

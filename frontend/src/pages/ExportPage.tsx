@@ -6,15 +6,40 @@ import { useWorkflow } from "../store";
 import { useToast } from "../components/ui/toast";
 import { Badge, Card } from "../components/ui/primitives";
 import { Button } from "../components/ui/button";
+import { ConfirmDialog, formatImpactCounts } from "../components/ui/dialog";
 import { Icon } from "../components/ui/icons";
 import { EmptyState, PageHeader, SectionHeading, Stat } from "../components/ui/layout";
 import type { QuizRecordDto } from "../types/api";
+
+export function quizRecordDisplayTitle(record: QuizRecordDto): string {
+  if (record.title?.trim()) return record.title.trim();
+  const docs = (record.documents ?? []).filter(Boolean);
+  if (docs.length > 0) {
+    const first = docs[0].replace(/\.(pdf|docx)$/i, "");
+    return docs.length > 1 ? `${first} 等 ${docs.length} 份文档` : first;
+  }
+  const total =
+    Number(record.question_config?.single_choice ?? 0) +
+    Number(record.question_config?.true_false ?? 0) +
+    Number(record.question_config?.fill_blank ?? 0);
+  const date = record.created_at?.slice(0, 10);
+  if (total > 0 && date) return `${total} 题试卷 · ${date}`;
+  if (total > 0) return `${total} 题试卷`;
+  return "未命名试卷";
+}
 
 export function ExportPage() {
   const { quiz, quizRecordId, setQuizRecordId, refreshQuiz, goto } = useWorkflow();
   const { push } = useToast();
   const [exporting, setExporting] = useState(false);
   const [exportingRecordId, setExportingRecordId] = useState<string | null>(null);
+  const [deletingQuiz, setDeletingQuiz] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<{
+    id: string;
+    title: string;
+    counts: Record<string, number>;
+    token: string;
+  } | null>(null);
   const [history, setHistory] = useState<QuizRecordDto[]>([]);
   const [batches, setBatches] = useState<Record<string, { batch_id: string; files: { id: string; kind: string; filename: string; download_url: string; is_current: boolean }[]; is_current: boolean }[]>>({});
 
@@ -57,14 +82,29 @@ export function ExportPage() {
     }
   }
 
-  async function removeQuiz(id: string) {
+  async function requestRemoveQuiz(record: QuizRecordDto) {
     try {
-      const impact = await api.quizDeletionImpact(id);
-      const detail = Object.entries(impact.counts)
-        .map(([key, value]) => `${value} ${key}`)
-        .join("、");
-      if (!window.confirm(`将删除该试卷及其 ${detail},不可恢复。确认删除?`)) return;
-      await api.deleteQuizRecord(id, impact.deletion_token);
+      const impact = await api.quizDeletionImpact(record.id);
+      setPendingDelete({
+        id: record.id,
+        title: quizRecordDisplayTitle(record),
+        counts: impact.counts,
+        token: impact.deletion_token,
+      });
+    } catch (error) {
+      push({
+        tone: "danger",
+        message: error instanceof ApiError ? `${error.message}(${error.action})` : "查询影响范围失败",
+      });
+    }
+  }
+
+  async function confirmRemoveQuiz() {
+    if (!pendingDelete) return;
+    setDeletingQuiz(true);
+    try {
+      await api.deleteQuizRecord(pendingDelete.id, pendingDelete.token);
+      setPendingDelete(null);
       await loadHistory();
       push({ tone: "success", message: "试卷及关联数据已删除" });
     } catch (error) {
@@ -72,6 +112,8 @@ export function ExportPage() {
         tone: "danger",
         message: error instanceof ApiError ? `${error.message}(${error.action})` : "删除失败",
       });
+    } finally {
+      setDeletingQuiz(false);
     }
   }
 
@@ -101,6 +143,16 @@ export function ExportPage() {
   const ready = quiz?.progress?.export_ready ?? false;
   const target = quiz?.progress?.target ?? 0;
   const approved = quiz?.progress?.approved ?? 0;
+  const missing = quiz?.progress?.missing ?? 0;
+  const unreviewed = quiz?.progress?.unreviewed ?? 0;
+  const gateHint =
+    missing > 0 && unreviewed > 0
+      ? `还缺 ${missing} 题，另有 ${unreviewed} 题待复核，导出门槛未满足。`
+      : missing > 0
+        ? `还缺 ${missing} 题，导出门槛未满足。`
+        : unreviewed > 0
+          ? `还有 ${unreviewed} 题待人工复核，导出门槛未满足。`
+          : "导出门槛未满足，请返回复核检查题目状态。";
 
   return (
     <section className="space-y-8" aria-labelledby="export-title">
@@ -137,7 +189,7 @@ export function ExportPage() {
               <>
                 <p className="mt-2 flex items-center gap-1.5 text-[length:var(--text-sm)] text-[var(--color-warning)]">
                   <Icon name="alert" size={15} />
-                  ▲ 还缺 {quiz?.progress?.missing ?? "?"} 题，导出门槛未满足。
+                  ▲ {gateHint}
                 </p>
                 <div className="mt-4">
                   <Button variant="secondary" onClick={() => goto(6)}>返回复核</Button>
@@ -205,8 +257,8 @@ export function ExportPage() {
                       </span>
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
-                          <p className="font-[family-name:var(--font-display)] text-[15px] font-semibold text-[var(--color-ink)]">
-                            {record.ai_profile_name ?? "未知配置"} · {record.model_name ?? ""}
+                          <p className="truncate font-[family-name:var(--font-display)] text-[15px] font-semibold text-[var(--color-ink)]">
+                            {quizRecordDisplayTitle(record)}
                           </p>
                           <Badge tone={record.status === "exported" ? "success" : record.status === "ready" ? "accent" : "neutral"}>
                             {record.status === "exported" ? "✓ 已导出" : record.status === "ready" ? "可导出" : "草稿"}
@@ -220,6 +272,12 @@ export function ExportPage() {
                           判断 {record.question_config.true_false ?? 0}
                           <span className="mx-1.5 opacity-50">/</span>
                           填空 {record.question_config.fill_blank ?? 0}
+                          {(record.ai_profile_name || record.model_name) && (
+                            <>
+                              <span className="mx-2 opacity-50">·</span>
+                              {[record.ai_profile_name, record.model_name].filter(Boolean).join(" / ")}
+                            </>
+                          )}
                         </p>
                       </div>
                     </div>
@@ -235,7 +293,7 @@ export function ExportPage() {
                           重新生成 Word
                         </Button>
                       )}
-                      <Button variant="ghost" onClick={() => void removeQuiz(record.id)}>
+                      <Button variant="ghost" onClick={() => void requestRemoveQuiz(record)}>
                         <Icon name="trash" size={14} />
                         删除
                       </Button>
@@ -302,6 +360,27 @@ export function ExportPage() {
           />
         )}
       </div>
+
+      <ConfirmDialog
+        open={Boolean(pendingDelete)}
+        title="确认删除历史试卷"
+        tone="danger"
+        confirmLabel="确认删除"
+        cancelLabel="取消"
+        loading={deletingQuiz}
+        onConfirm={() => void confirmRemoveQuiz()}
+        onCancel={() => setPendingDelete(null)}
+        description={
+          pendingDelete ? (
+            <>
+              <p>即将删除试卷「{pendingDelete.title}」，删除后不可恢复。</p>
+              <p className="text-[length:var(--text-xs)] text-[var(--color-muted)]">
+                将一并清除：{formatImpactCounts(pendingDelete.counts)}。
+              </p>
+            </>
+          ) : null
+        }
+      />
     </section>
   );
 }

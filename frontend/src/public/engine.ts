@@ -13,6 +13,7 @@ import type {
 import {
   callAi,
   byokFingerprint,
+  getByokSettings,
   getByokSummary,
   type AiBlock,
   type AiTask,
@@ -61,6 +62,67 @@ const QUESTION_TYPE_LABELS = {
 
 const BLOOM_LEVELS = new Set(["remember", "understand", "apply", "analyze"]);
 const SUPPORTED_TYPES = new Set(["single_choice", "true_false", "fill_blank"]);
+const FATAL_AI_CODES = new Set([
+  "CONSENT_REQUIRED",
+  "AI_JOB_PROFILE_CHANGED",
+  "AI_KEY_INVALID",
+  "AI_NOT_CONFIGURED",
+  "AI_KEY_MISSING",
+  "AI_ENDPOINT_NOT_FOUND",
+]);
+const TRANSIENT_AI_CODES = new Set([
+  "AI_UPSTREAM_BUSY",
+  "AI_UPSTREAM_FAILED",
+  "AI_NETWORK",
+  "AI_TIMEOUT",
+]);
+
+export interface EngineRuntimeHooks {
+  concurrency?: number;
+  baseBackoffMs?: number;
+  aiCaller?: (task: AiTask) => Promise<unknown>;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+let runtimeHooks: EngineRuntimeHooks = {};
+
+/** 供测试或高级配置调整并发与退避策略；不传参则恢复默认配置。 */
+export function configureEngineRuntime(hooks: EngineRuntimeHooks = {}) {
+  runtimeHooks = { ...hooks };
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function resolvedConcurrency(): number {
+  const configured =
+    runtimeHooks.concurrency ??
+    getByokSettings().concurrency ??
+    PUBLIC_LIMITS.defaultConcurrency;
+  const parsed = Math.floor(Number(configured));
+  if (!Number.isFinite(parsed) || parsed < 1) return PUBLIC_LIMITS.defaultConcurrency;
+  return Math.min(PUBLIC_LIMITS.maxConcurrency, parsed);
+}
+
+function isFatalAiError(error: unknown): boolean {
+  if (!(error instanceof EngineError)) return false;
+  return error.status === 401 || error.status === 402 || FATAL_AI_CODES.has(error.code);
+}
+
+function isTransientAiError(error: unknown): boolean {
+  if (!(error instanceof EngineError)) return false;
+  return error.status === 429 || error.status === 503 || TRANSIENT_AI_CODES.has(error.code);
+}
+
+export function isSlotMissing(question: QuestionDto | undefined): boolean {
+  return (
+    !question ||
+    !question.stem ||
+    question.validation_state !== "passed" ||
+    question.review_state === "rejected"
+  );
+}
 
 let state: PublicState | null = null;
 let initPromise: Promise<PublicState> | null = null;
@@ -71,6 +133,15 @@ const blobCache = new Map<string, Blob>();
 function current(): PublicState {
   if (!state) throw new EngineError(503, "NOT_READY", "本地数据尚未初始化。", "刷新页面重试");
   return state;
+}
+
+/** 供自动化测试重置引擎内存与运行时钩子。 */
+export function resetEngineForTests() {
+  if (persistTimer) clearTimeout(persistTimer);
+  persistTimer = undefined;
+  state = null;
+  initPromise = null;
+  runtimeHooks = {};
 }
 
 export function ensureState(): Promise<PublicState> {
@@ -87,6 +158,13 @@ export function ensureState(): Promise<PublicState> {
           job.updated_at = nowIso();
           changed = true;
         }
+      }
+      // 为旧版持久化的驳回题和校验失败题重新计算缺失数，保留原修改时间。
+      for (const quiz of loaded.quizzes) {
+        const updated = quiz.updated_at;
+        refreshQuiz(quiz);
+        syncFrozenPointsUsed(quiz);
+        quiz.updated_at = updated;
       }
       for (const document of loaded.documents) {
         if (document.dto.parse_status === "running" || document.dto.parse_status === "pending") {
@@ -126,8 +204,8 @@ function persist(immediate = false) {
 }
 
 function jobDto(job: StoredJob): JobDto {
-  const { payload: _payload, ...dto } = job;
-  return clone(dto);
+  const { payload, ...dto } = job;
+  return clone({ ...dto, document_ids: payload.document_ids, question_config: payload.question_config });
 }
 
 function findJob(id: string): StoredJob | undefined {
@@ -203,22 +281,53 @@ function blankQuestion(quizId: string, plan: SlotPlan): QuestionDto {
   };
 }
 
+function invalidateExports(quizId: string) {
+  for (const file of current().exports[quizId] ?? []) {
+    file.is_current = false;
+  }
+}
+
+function syncFrozenPointsUsed(quiz: QuizRecordDto) {
+  const used = new Set(
+    (quiz.questions ?? [])
+      .filter((question) => Boolean(question.stem) && Boolean(question.knowledge_point_id))
+      .map((question) => question.knowledge_point_id),
+  );
+  for (const point of quiz.frozen_points ?? []) {
+    point.used = used.has(point.id);
+  }
+}
+
 function refreshQuiz(quiz: QuizRecordDto) {
   const questions = (quiz.questions ?? []).filter(Boolean);
   const target = questionTotal(quiz.question_config);
-  const approved = questions.filter((q) => q.review_state === "approved" && q.stem).length;
-  const missing = questions.filter((q) => !q.stem).length;
-  const allValid = questions.every((q) => q.stem && q.validation_state === "passed");
+  const approved = questions.filter(
+    (q) => q.stem && q.validation_state === "passed" && q.review_state === "approved",
+  ).length;
+  const unreviewed = questions.filter(
+    (q) => q.stem && q.validation_state === "passed" && q.review_state === "unreviewed",
+  ).length;
+  const rejected = questions.filter((q) => q.review_state === "rejected").length;
+  // 缺失口径与本地版一致：空槽位、未通过程序校验或已驳回均计入缺失（规格 4.3 / v2.0）
+  const missing = questions.filter((q) => isSlotMissing(q)).length;
+  const allValid =
+    questions.length === target &&
+    questions.every((q) => Boolean(q.stem) && q.validation_state === "passed");
   quiz.progress = {
     target,
     approved,
-    unreviewed: questions.filter((q) => q.review_state === "unreviewed" && q.stem).length,
-    rejected: questions.filter((q) => q.review_state === "rejected").length,
+    unreviewed,
+    rejected,
     missing,
     export_ready: target > 0 && approved >= target && missing === 0 && allValid,
   };
-  if (quiz.status !== "exported") {
-    quiz.status = quiz.progress.export_ready ? "ready" : "draft";
+  if (!quiz.progress.export_ready) {
+    if (quiz.status === "exported") {
+      invalidateExports(quiz.id);
+    }
+    quiz.status = "draft";
+  } else if (quiz.status !== "exported") {
+    quiz.status = "ready";
   }
   quiz.updated_at = nowIso();
 }
@@ -231,6 +340,7 @@ function createJob(input: {
   documentId?: string | null;
   quizRecordId?: string | null;
 }): StoredJob {
+  if (input.quizRecordId) ensureIdle(input.quizRecordId);
   const job: StoredJob = {
     id: newId("job"),
     job_type: input.type,
@@ -245,10 +355,11 @@ function createJob(input: {
     created_at: nowIso(),
     updated_at: nowIso(),
     finished_at: null,
-    payload: input.payload,
+    payload: { ...input.payload, profile_fingerprint: byokFingerprint() },
   };
   current().jobs.unshift(job);
-  current().jobs = current().jobs.slice(0, 40);
+  current().jobs = current().jobs.filter((item, index) =>
+    index < 40 || ["queued", "running", "interrupted"].includes(item.status));
   persist();
   return job;
 }
@@ -258,8 +369,29 @@ function updateJob(job: StoredJob, patch: Partial<JobDto>) {
   persist();
 }
 
+function ensureIdle(quizId: string, except?: string) {
+  if (current().jobs.some((job) => job.quiz_record_id === quizId && job.id !== except &&
+    ["queued", "running"].includes(job.status))) {
+    throw new EngineError(409, "GENERATION_ACTIVE", "试卷正在生成。", "等本次生成完成后再操作");
+  }
+}
+
 function isCancelled(jobId: string): boolean {
-  return findJob(jobId)?.status === "cancelled";
+  return findJob(jobId)?.status !== "running";
+}
+
+function checkJobAccess(job: StoredJob, consentId = job.payload.consent_id) {
+  if (job.payload.profile_fingerprint && job.payload.profile_fingerprint !== byokFingerprint()) {
+    throw new EngineError(409, "AI_JOB_PROFILE_CHANGED", "任务使用的服务或模型已变更。", "恢复原配置后继续");
+  }
+  if (!consentId || consentStatus(PUBLIC_PROFILE_ID).consent?.id !== consentId) {
+    throw new EngineError(403, "CONSENT_REQUIRED", "数据发送授权已失效。", "返回 AI 配置重新确认");
+  }
+}
+
+function beforeSend(job: StoredJob) {
+  if (isCancelled(job.id)) throw new EngineError(409, "CANCELLED", "任务已取消。");
+  checkJobAccess(job);
 }
 
 function failJob(job: StoredJob, error: unknown) {
@@ -268,6 +400,12 @@ function failJob(job: StoredJob, error: unknown) {
     error instanceof EngineError
       ? error
       : new EngineError(500, "ENGINE_FAILED", "处理过程中出现未知错误。", "稍后重试");
+  if (["CONSENT_REQUIRED", "AI_JOB_PROFILE_CHANGED", "AI_KEY_MISSING"].includes(engineError.code)) {
+    updateJob(job, { status: "interrupted", stage: engineError.message,
+      error: { code: engineError.code, message: engineError.message } });
+    persist(true);
+    return;
+  }
   const quiz = job.quiz_record_id ? findQuiz(job.quiz_record_id) : null;
   const generated = quiz?.questions?.some((question) => question.stem) ?? false;
   job.status = job.job_type === "generation" && generated ? "partial" : "failed";
@@ -281,13 +419,13 @@ function failJob(job: StoredJob, error: unknown) {
 export async function runJob(jobId: string): Promise<void> {
   const job = findJob(jobId);
   if (!job) return;
-  if (job.status === "cancelled") return;
+  if (job.status !== "queued") return;
   job.status = "running";
   job.stage = job.job_type === "extraction" ? "准备抽取" : "准备生成";
   job.error = null;
   job.finished_at = null;
   job.updated_at = nowIso();
-  persist();
+  persist(true);
 
   try {
     if (job.job_type === "extraction") await runExtraction(job);
@@ -375,14 +513,15 @@ function parseCandidates(
   return { candidates, errors };
 }
 
-async function extractChunk(blocks: SourceBlock[], quota: number): Promise<CandidatePoint[]> {
+async function extractChunk(job: StoredJob, blocks: SourceBlock[], quota: number): Promise<CandidatePoint[]> {
   const allowed = new Map(blocks.map((block) => [block.id, block]));
   const payload: AiBlock[] = blocks.map((block) => ({ id: block.id, text: block.text }));
   let repair: string | undefined;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     let raw: unknown;
     try {
-      raw = await callAi({ kind: "extraction", blocks: payload, quota, repair_errors: repair });
+      beforeSend(job);
+      raw = await callAi({ kind: "extraction", blocks: payload, quota, repair_errors: repair }, () => beforeSend(job));
     } catch (error) {
       if (error instanceof EngineError && error.code === "AI_INVALID_RESPONSE" && attempt < 2) {
         repair = "上一次返回的内容无法解析。只返回 JSON 对象 {points:[...]}，不要输出解释或 Markdown。";
@@ -498,7 +637,8 @@ async function runExtraction(job: StoredJob) {
     job.stage = `提取原子考点 ${index + 1} / ${chunks.length}`;
     job.updated_at = nowIso();
     persist();
-    const candidates = await extractChunk(chunk.blocks, quotas[index]);
+    const candidates = await extractChunk(job, chunk.blocks, quotas[index]);
+    if (isCancelled(job.id)) return;
     for (const candidate of candidates) {
       if (current().points.some((point) => point.extraction_job_id === job.id && semanticNormalize(point.content) === semanticNormalize(candidate.content) && point.source_block_id === candidate.source_block_id)) {
         continue;
@@ -507,6 +647,7 @@ async function runExtraction(job: StoredJob) {
     }
     job.current = index + 1;
     updateJob(job, { current: job.current });
+    persist(true);
   }
   if (isCancelled(job.id)) return;
 
@@ -597,51 +738,53 @@ function pointPool(quiz: QuizRecordDto, payload: JobPayload): KnowledgePointDto[
   const pool = ids
     .map((id) => findPoint(id))
     .filter((point): point is KnowledgePointDto => Boolean(point));
-  if (pool.length) return pool;
-  return current().points.filter((point) => point.selected);
+  return pool;
 }
 
-function greedyMatch(
-  slots: SlotPlan[],
-  candidates: Record<number, string[]>,
-): Record<number, string> {
-  const result: Record<number, string> = {};
-  const used = new Map<string, number>();
-  for (const slot of slots) {
-    const options = candidates[slot.slot_number] ?? [];
-    const fresh = options.find((id) => !used.has(id)) ?? options[0];
-    if (fresh) {
-      result[slot.slot_number] = fresh;
-      used.set(fresh, (used.get(fresh) ?? 0) + 1);
-    }
-  }
-  return result;
+interface RateLimitGate {
+  until: number;
 }
 
 async function generateSlot(input: {
-  jobId: string;
+  job: StoredJob;
+  reserved: Set<string>;
   quiz: QuizRecordDto;
   question: QuestionDto;
   plan: SlotPlan;
   pool: KnowledgePointDto[];
   candidates: string[];
   preferred?: string;
+  rateGate: RateLimitGate;
+  shouldAbort: () => boolean;
 }): Promise<boolean> {
-  const { jobId, question, plan, pool, candidates } = input;
-  if (question.question_type === "single_choice" && plan.answer_letter) {
-    // 单选题的答案位置由 slot plan 决定，但模型给的是选项内容，最终以内容匹配为准。
-  }
-  const ordered = [
-    ...(input.preferred ? [input.preferred] : []),
-    ...candidates.filter((id) => id !== input.preferred),
-  ];
+  const { job, reserved, quiz, question, plan, pool, candidates, rateGate, shouldAbort } = input;
+  const jobId = job.id;
+  const aiCaller = runtimeHooks.aiCaller ?? callAi;
+  const sleep = runtimeHooks.sleep ?? defaultSleep;
+  const baseBackoffMs = runtimeHooks.baseBackoffMs ?? 1_000;
+
+  let pointId = input.preferred;
   let repair: string | undefined;
+  let transientRetries = 0;
 
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    if (isCancelled(jobId)) return false;
-    const pointId = ordered[Math.min(ordered.length - 1, Math.floor(attempt / 2))];
+    if (isCancelled(jobId) || shouldAbort()) return false;
+    while (rateGate.until > Date.now()) {
+      await sleep(rateGate.until - Date.now());
+      if (isCancelled(jobId) || shouldAbort()) return false;
+    }
+
+    if (attempt === 3 && !transientRetries) {
+      // 仅使用没有分给其他工作线程的备用考点，同步占用后再发送。
+      const spare = candidates.find((id) => !reserved.has(id));
+      if (spare) {
+        pointId = spare;
+        reserved.add(spare);
+      }
+    }
     const point = pool.find((item) => item.id === pointId);
     if (!point) continue;
+    beforeSend(job);
     const block = findBlock(point.source_block_id);
     const blockText = block?.text ?? point.content;
     const task: AiTask = {
@@ -655,22 +798,56 @@ async function generateSlot(input: {
     };
     let raw: unknown;
     try {
-      raw = await callAi(task);
+      question.attempt_count += 1;
+      raw = await aiCaller(task, () => {
+        if (shouldAbort()) throw new EngineError(409, "CANCELLED", "任务已停止。");
+        beforeSend(job);
+      });
     } catch (error) {
-      if (
-        error instanceof EngineError &&
-        (error.status === 401 ||
-          error.status === 402 ||
-          error.status === 429 ||
-          error.status === 503 ||
-          error.code === "AI_NETWORK" ||
-          error.code === "AI_TIMEOUT")
-      ) {
+      if (isCancelled(jobId) || shouldAbort()) return false;
+      if (isFatalAiError(error)) {
         throw error;
       }
+      if (isTransientAiError(error)) {
+        const engineErr = error as EngineError;
+        const retryAfter = engineErr.retryAfterMs;
+        const jitter = baseBackoffMs > 0 ? Math.floor(Math.random() * Math.min(250, baseBackoffMs)) : 0;
+        const waitMs =
+          retryAfter !== undefined && retryAfter >= 0
+            ? Math.min(30_000, retryAfter)
+            : Math.min(30_000, baseBackoffMs * 2 ** transientRetries + jitter);
+        transientRetries += 1;
+        if (engineErr.status === 429 || engineErr.code === "AI_UPSTREAM_BUSY") {
+          rateGate.until = Math.max(rateGate.until, Date.now() + waitMs);
+        }
+        if (attempt < 4) {
+          if (waitMs > 0) {
+            updateJob(job, { stage: "服务暂时繁忙，正在等待重试" });
+            await sleep(waitMs);
+          }
+          repair = "上一次请求触发临时限流或网络抖动，请重新按要求返回单一 JSON 对象。";
+          continue;
+        }
+        if (!question.stem) {
+          question.validation_state = "failed";
+          question.validation_issues = [
+            {
+              code: engineErr.code,
+              message: engineErr.message,
+              severity: "blocking",
+            },
+          ];
+        }
+        return false;
+      }
       repair = error instanceof EngineError ? error.message : "AI 请求失败";
+      if (error instanceof EngineError && error.code === "AI_BAD_REQUEST") break;
       continue;
     }
+
+    // 取消后丢弃在途未提交结果（规格 6.3）
+    if (isCancelled(jobId) || shouldAbort()) return false;
+
     const parsed = parseQuestion(raw, plan.question_type);
     if (!parsed) {
       repair = "必须返回指定字段的 JSON 对象，不要输出其他文本。";
@@ -700,6 +877,10 @@ async function generateSlot(input: {
       block_text: blockText,
     });
 
+    if (!report.passed && attempt < 4) {
+      repair = report.issues.map((issue) => issue.message).join("；");
+      continue;
+    }
     question.stem = parsed.stem;
     question.options = plan.question_type === "single_choice" ? options : null;
     question.answer = answer || null;
@@ -714,14 +895,23 @@ async function generateSlot(input: {
     };
     question.validation_state = report.passed ? "passed" : "failed";
     question.validation_issues = issuesOf(report) as ValidationIssue[];
-    question.attempt_count += 1;
+    question.review_state = "unreviewed";
+    if (quiz.status === "exported") {
+      invalidateExports(quiz.id);
+      quiz.status = "draft";
+    }
 
     if (report.passed) {
-      const frozen = input.quiz.frozen_points?.find((item) => item.id === point.id);
+      const frozen = quiz.frozen_points?.find((item) => item.id === point.id);
       if (frozen) frozen.used = true;
       return true;
     }
-    repair = report.issues.map((issue) => issue.message).join("；");
+    return false;
+  }
+  if (!question.stem) {
+    question.validation_state = "failed";
+    question.validation_issues = [{ code: "GENERATION_FAILED", severity: "blocking",
+      message: repair || "本题生成失败，请重试或手动填写。" }];
   }
   return false;
 }
@@ -747,68 +937,113 @@ async function runGeneration(job: StoredJob) {
     const plan = plans.find((item) => item.slot_number === target?.slot_number);
     targets = plan ? [plan] : [];
   } else {
-    targets = plans.filter((plan) => !questionBySlot(quiz, plan.slot_number)?.stem);
+    targets = plans.filter((plan) => isSlotMissing(questionBySlot(quiz, plan.slot_number)));
   }
-  job.total = targets.length;
-  job.current = 0;
-  updateJob(job, { total: targets.length, stage: "建立题目槽位" });
+  const done = job.payload.completed_slots ??= [];
+  targets = targets.filter((plan) => !done.includes(plan.slot_number));
+  job.current = done.length;
+  job.total = targets.length + done.length;
+  updateJob(job, { total: job.total, stage: "建立题目槽位" });
+  persist(true);
 
   if (!targets.length) {
     finishGeneration(job, quiz);
     return;
   }
 
-  const pool = pointPool(quiz, job.payload);
+  const targetNumbers = new Set(targets.map((plan) => plan.slot_number));
+  const occupied = new Set(quiz.questions.filter((q) => !targetNumbers.has(q.slot_number) && q.stem)
+    .map((q) => q.knowledge_point_id));
+  const pool = pointPool(quiz, job.payload).filter((p) => !occupied.has(p.id));
   if (!pool.length) {
     throw new EngineError(409, "NO_POINTS", "没有可用考点，请返回上一步重新选择。", "返回选择考点");
   }
   const candidates: Record<number, string[]> = {};
-  for (const plan of plans) {
+  for (const plan of targets) {
     const eligible = pool
       .filter((point) => point.eligible_types.includes(plan.question_type))
       .map((point) => point.id);
-    candidates[plan.slot_number] = eligible.length ? eligible : pool.map((point) => point.id);
+    candidates[plan.slot_number] = eligible;
   }
   const assignment =
-    bipartiteMatch(targets.map((plan) => plan.slot_number), candidates, quiz.seed) ??
-    greedyMatch(targets, candidates);
-
-  for (const [index, plan] of targets.entries()) {
-    if (isCancelled(job.id)) return;
-    const question = questionBySlot(quiz, plan.slot_number);
-    if (!question) continue;
-    job.stage = `生成第 ${index + 1} / ${targets.length} 题 · ${QUESTION_TYPE_LABELS[plan.question_type]}`;
-    job.updated_at = nowIso();
-    persist();
-    await generateSlot({
-      jobId: job.id,
-      quiz,
-      question,
-      plan,
-      pool,
-      candidates: candidates[plan.slot_number] ?? [],
-      preferred: assignment[plan.slot_number],
-    });
-    job.current = index + 1;
-    refreshQuiz(quiz);
-    updateJob(job, { current: job.current });
+    bipartiteMatch(targets.map((plan) => plan.slot_number), candidates, quiz.seed);
+  if (!assignment) {
+    throw new EngineError(409, "INSUFFICIENT_POINT_MATCHING", "考点无法逐题匹配。", "增选适用考点或减少题数");
   }
+  const reserved = new Set(Object.values(assignment));
+
+  const concurrency = Math.max(1, Math.min(resolvedConcurrency(), targets.length));
+  const rateGate: RateLimitGate = { until: 0 };
+  let cursor = 0;
+  let completed = done.length;
+  let fatalError: unknown = null;
+  job.failed_count ??= 0;
+
+  const worker = async () => {
+    while (true) {
+      if (isCancelled(job.id) || fatalError) return;
+      const nextIndex = cursor;
+      if (nextIndex >= targets.length) return;
+      cursor += 1;
+      const plan = targets[nextIndex];
+      const question = questionBySlot(quiz, plan.slot_number);
+      if (!question) continue;
+      job.stage =
+        concurrency > 1
+          ? `并发生成中（${concurrency} 路）· 已完成 ${completed} / ${job.total} 题`
+          : `生成第 ${completed + 1} / ${job.total} 题 · ${QUESTION_TYPE_LABELS[plan.question_type]}`;
+      job.updated_at = nowIso();
+      persist();
+      try {
+        const success = await generateSlot({
+          job,
+          reserved,
+          quiz,
+          question,
+          plan,
+          pool,
+          candidates: candidates[plan.slot_number] ?? [],
+          preferred: assignment[plan.slot_number],
+          rateGate,
+          shouldAbort: () => Boolean(fatalError),
+        });
+        if (!success && !isCancelled(job.id) && !fatalError) job.failed_count = (job.failed_count ?? 0) + 1;
+      } catch (error) {
+        if (!fatalError) fatalError = error;
+        return;
+      }
+      if (isCancelled(job.id) || fatalError) return;
+      done.push(plan.slot_number);
+      completed += 1;
+      job.current = completed;
+      refreshQuiz(quiz);
+      updateJob(job, {
+        current: completed,
+        stage:
+          concurrency > 1
+            ? `并发生成中（${concurrency} 路）· 已完成 ${completed} / ${job.total} 题`
+            : `已完成 ${completed} / ${job.total} 题 · ${QUESTION_TYPE_LABELS[plan.question_type]}`,
+      });
+      persist(true);
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
 
   if (isCancelled(job.id)) return;
+  if (fatalError) throw fatalError;
   finishGeneration(job, quiz);
 }
 
 function finishGeneration(job: StoredJob, quiz: QuizRecordDto) {
-  const used = new Set(
-    (quiz.questions ?? []).filter((question) => question.stem).map((question) => question.knowledge_point_id),
-  );
-  for (const point of quiz.frozen_points ?? []) {
-    point.used = used.has(point.id);
-  }
+  const slotFailed = Boolean(job.failed_count);
+  syncFrozenPointsUsed(quiz);
   refreshQuiz(quiz);
   const missing = quiz.progress?.missing ?? 0;
-  job.status = missing > 0 ? "partial" : "completed";
-  job.stage = missing > 0 ? `部分完成，还缺 ${missing} 题` : "已完成";
+  job.status = slotFailed || (job.payload.mode !== "regenerate" && missing > 0) ? "partial" : "completed";
+  job.stage = slotFailed && job.payload.mode === "regenerate"
+    ? "本题未能重新生成"
+    : job.status === "partial" ? `部分完成，还缺 ${missing} 题` : "已完成";
   job.current = job.total;
   job.finished_at = nowIso();
   job.updated_at = nowIso();
@@ -964,15 +1199,15 @@ export function cancelJob(id: string) {
   return { status: job.status };
 }
 
-export function resumeJob(id: string) {
+export function resumeJob(id: string, consentId?: string) {
   const job = findJob(id);
   if (!job) throw new EngineError(404, "JOB_NOT_FOUND", "任务不存在。", "刷新页面重试");
-  const resumable =
-    job.status === "interrupted" ||
-    (job.job_type === "extraction" && job.status === "failed");
-  if (!resumable) {
+  if (job.status !== "interrupted") {
     throw new EngineError(409, "JOB_NOT_RESUMABLE", "当前任务状态不能继续。", "查看任务状态");
   }
+  if (job.quiz_record_id) ensureIdle(job.quiz_record_id, job.id);
+  checkJobAccess(job, consentId);
+  if (consentId) job.payload.consent_id = consentId;
   job.status = "queued";
   job.error = null;
   job.finished_at = null;
@@ -1087,6 +1322,7 @@ export function createExtractionJob(body: Record<string, unknown>) {
       document_ids: documentIds,
       consent_id: String(body.consent_id),
       target_question_count: target,
+      question_config: body.question_config ? clampConfig(body.question_config) : undefined,
     },
   });
   void runJob(job.id);
@@ -1193,7 +1429,7 @@ export function getQuizRecord(id: string): QuizRecordDto {
 export function fillMissing(quizId: string, consentId: string) {
   const quiz = findQuiz(quizId);
   if (!quiz) throw new EngineError(404, "QUIZ_NOT_FOUND", "试卷不存在。", "返回历史列表");
-  const missing = (quiz.questions ?? []).filter((question) => !question.stem).length;
+  const missing = (quiz.questions ?? []).filter((question) => isSlotMissing(question)).length;
   if (!missing) throw new EngineError(409, "NOTHING_MISSING", "当前没有缺失的题目。", "返回复核");
   if (!consentId) throw new EngineError(403, "CONSENT_REQUIRED", "请先确认数据发送范围。", "返回 AI 配置");
   const job = createJob({
@@ -1251,6 +1487,13 @@ export function quizDeletionImpact(id: string) {
 
 export function deleteQuizRecord(id: string, token: string) {
   if (token !== `quiz-${id}`) throw new EngineError(403, "INVALID_TOKEN", "删除凭证无效。", "重新打开删除确认");
+  ensureIdle(id);
+  for (const file of current().exports[id] ?? []) {
+    const url = blobUrls.get(file.id);
+    if (url) URL.revokeObjectURL(url);
+    blobUrls.delete(file.id);
+    blobCache.delete(file.id);
+  }
   current().quizzes = current().quizzes.filter((quiz) => quiz.id !== id);
   delete current().exports[id];
   persist(true);
@@ -1260,17 +1503,19 @@ export function deleteQuizRecord(id: string, token: string) {
 // 复核
 // ---------------------------------------------------------------------------
 
-function revalidate(question: QuestionDto) {
+function revalidate(question: QuestionDto, answerContent?: string | null) {
   if (!question.stem) {
     question.validation_state = "pending";
     question.validation_issues = [];
     return;
   }
+  // 人工编辑判断题不传入生成期随机种子 target_answer，避免被初始种子死锁（v2.0）
   const report = validateQuestion({
     question_type: question.question_type,
     stem: question.stem,
     options: question.options,
     answer: question.answer,
+    answer_content: answerContent,
     acceptable_answers: question.acceptable_answers,
     explanation: question.explanation,
     point_content: question.source?.point_content ?? "",
@@ -1284,6 +1529,45 @@ export function patchQuestion(id: string, body: Record<string, unknown>) {
   const found = findQuestion(id);
   if (!found) throw new EngineError(404, "QUESTION_NOT_FOUND", "题目不存在。", "刷新页面重试");
   const { quiz, question } = found;
+  ensureIdle(quiz.id);
+
+  const requestedPointId =
+    typeof body.knowledge_point_id === "string" ? body.knowledge_point_id.trim() : "";
+  const effectivePointId = requestedPointId || question.knowledge_point_id || "";
+  if (!question.stem && !effectivePointId) {
+    throw new EngineError(
+      422,
+      "KNOWLEDGE_POINT_REQUIRED",
+      "空槽位手动填写必须选择一个本试卷冻结考点。",
+      "请先在编辑表单中选择关联考点",
+    );
+  }
+  if (requestedPointId) {
+    const frozen = quiz.frozen_points?.find((item) => item.id === requestedPointId);
+    if (!frozen) {
+      throw new EngineError(
+        422,
+        "POINT_NOT_FROZEN",
+        "只能选择本试卷冻结的考点。",
+        "请从试卷考点池中选择",
+      );
+    }
+    const point = findPoint(requestedPointId);
+    const block = point ? findBlock(point.source_block_id) : undefined;
+    if (!point || !block || !frozen.eligible_types.includes(question.question_type) ||
+        (frozen.used && requestedPointId !== question.knowledge_point_id)) {
+      throw new EngineError(422, "POINT_UNAVAILABLE", "该考点已用、题型不符或原文缺失。", "请选择其他可用考点");
+    }
+    question.knowledge_point_id = requestedPointId;
+    question.source = {
+      point_content: point.content,
+      locator_label: block.locator_label,
+      block_text: block.text,
+      page_number: block.page_number,
+    };
+  }
+
+  let answerContent: string | undefined;
   if (typeof body.stem === "string") question.stem = body.stem;
   if (typeof body.explanation === "string") question.explanation = body.explanation;
   if (question.question_type === "single_choice") {
@@ -1291,20 +1575,11 @@ export function patchQuestion(id: string, body: Record<string, unknown>) {
       question.options = body.options.map((option) => String(option).trim());
     }
     if (typeof body.answer_content === "string") {
+      answerContent = body.answer_content;
       const index = (question.options ?? []).findIndex(
         (option) => normalizeText(option) === normalizeText(String(body.answer_content)),
       );
       question.answer = index >= 0 ? "ABCD"[index] : null;
-      if (index < 0) {
-        question.validation_state = "failed";
-        question.validation_issues = [
-          {
-            code: "ANSWER_NOT_FOUND",
-            message: "正确答案内容必须与某个选项完全一致",
-            severity: "blocking",
-          },
-        ];
-      }
     }
   } else if (question.question_type === "true_false") {
     if (typeof body.answer === "string") question.answer = body.answer;
@@ -1314,8 +1589,9 @@ export function patchQuestion(id: string, body: Record<string, unknown>) {
       question.acceptable_answers = body.acceptable_answers.map((answer) => String(answer));
     }
   }
-  revalidate(question);
+  revalidate(question, answerContent);
   question.review_state = "unreviewed";
+  syncFrozenPointsUsed(quiz);
   refreshQuiz(quiz);
   persist(true);
   return clone(question);
@@ -1325,12 +1601,13 @@ export function reviewQuestion(id: string, decision: "approve" | "reject") {
   const found = findQuestion(id);
   if (!found) throw new EngineError(404, "QUESTION_NOT_FOUND", "题目不存在。", "刷新页面重试");
   const { quiz, question } = found;
+  ensureIdle(quiz.id);
   if (decision === "approve" && (!question.stem || question.validation_state !== "passed")) {
     throw new EngineError(409, "QUESTION_NOT_VALID", "未通过程序校验的题目不能直接通过。", "先修正题目");
   }
   question.review_state = decision === "approve" ? "approved" : "rejected";
   refreshQuiz(quiz);
-  persist();
+  persist(true);
   return clone(question);
 }
 
@@ -1338,6 +1615,7 @@ export function deleteQuestion(id: string) {
   const found = findQuestion(id);
   if (!found) throw new EngineError(404, "QUESTION_NOT_FOUND", "题目不存在。", "刷新页面重试");
   const { quiz, question } = found;
+  ensureIdle(quiz.id);
   question.stem = null;
   question.options = null;
   question.answer = null;
@@ -1348,6 +1626,7 @@ export function deleteQuestion(id: string) {
   question.validation_state = "pending";
   question.validation_issues = [];
   question.review_state = "unreviewed";
+  syncFrozenPointsUsed(quiz);
   refreshQuiz(quiz);
   persist(true);
 }
@@ -1356,13 +1635,13 @@ export function bulkReview(quizId: string, ids: string[]) {
   const quiz = findQuiz(quizId);
   if (!quiz) throw new EngineError(404, "QUIZ_NOT_FOUND", "试卷不存在。", "返回历史列表");
   const set = new Set(ids);
-  let approved = 0;
-  for (const question of quiz.questions ?? []) {
-    if (set.has(question.id) && question.stem && question.validation_state === "passed") {
-      question.review_state = "approved";
-      approved += 1;
-    }
+  ensureIdle(quizId);
+  const selected = (quiz.questions ?? []).filter((question) => set.has(question.id));
+  if (selected.length !== set.size || selected.some((q) => isSlotMissing(q) || q.review_state !== "unreviewed")) {
+    throw new EngineError(409, "QUESTION_NOT_VALID", "部分题目已不在待复核状态。", "刷新后重新确认");
   }
+  for (const question of selected) question.review_state = "approved";
+  const approved = selected.length;
   refreshQuiz(quiz);
   persist(true);
   return { approved };
@@ -1393,12 +1672,17 @@ function checkExportGate(quiz: QuizRecordDto) {
   }
 }
 
-function exportFilename(kind: "student" | "answer"): string {
+function safeFilenameSegment(raw: string): string {
+  return raw.replace(/[\\/:*?"<>|]+/g, "_").replace(/\s+/g, " ").trim().slice(0, 60);
+}
+
+function exportFilename(kind: "student" | "answer", customTitle?: string): string {
   const date = new Date();
   const stamp = `${date.getFullYear()}${String(date.getMonth() + 1).padStart(2, "0")}${String(
     date.getDate(),
   ).padStart(2, "0")}`;
-  return `AI出题精灵_${stamp}_${kind === "student" ? "题目版" : "答案版"}.docx`;
+  const prefix = customTitle?.trim() ? safeFilenameSegment(customTitle) : "AI出题精灵";
+  return `${prefix || "AI出题精灵"}_${stamp}_${kind === "student" ? "题目版" : "答案版"}.docx`;
 }
 
 function bindBlob(file: ExportFileRecord, blob: Blob) {
@@ -1416,7 +1700,13 @@ async function hydrateExports(quizId: string) {
   if (!quiz) return;
   for (const file of files) {
     if (file.download_url) continue;
-    const blob = await buildExportBlob(quiz, file.kind);
+    // 旧版本仅存元数据，不允许用未复核的新草稿重建历史文件。
+    if (!(file.blob instanceof Blob) && (!file.is_current || !quiz.progress?.export_ready)) continue;
+    const blob = file.blob instanceof Blob ? file.blob : await buildExportBlob(
+      quiz,
+      file.kind,
+      file.custom_title ? { title: file.custom_title } : undefined,
+    );
     bindBlob(file, blob);
   }
 }
@@ -1426,31 +1716,36 @@ export async function listExports(quizId: string) {
   const files = current().exports[quizId] ?? [];
   const batches = new Map<string, ExportFileRecord[]>();
   for (const file of files) {
+    if (!file.download_url) continue;
     const list = batches.get(file.batch_id) ?? [];
     list.push(file);
     batches.set(file.batch_id, list);
   }
   const items = [...batches.entries()].map(([batchId, batchFiles]) => ({
     batch_id: batchId,
-    files: clone(batchFiles),
+    files: batchFiles.map(({ blob: _blob, ...file }) => clone(file)),
     is_current: batchFiles.some((file) => file.is_current),
   }));
   return { items };
 }
 
-export async function createExports(quizId: string) {
+export async function createExports(quizId: string, options?: { title?: string }) {
   const quiz = findQuiz(quizId);
   if (!quiz) throw new EngineError(404, "QUIZ_NOT_FOUND", "试卷不存在。", "返回历史列表");
+  ensureIdle(quizId);
   checkExportGate(quiz);
+  const customTitle = options?.title?.trim() || quiz.title?.trim() || undefined;
   const batchId = newId("batch");
   const records: ExportFileRecord[] = [];
   for (const kind of ["student", "answer"] as const) {
-    const blob = await buildExportBlob(quiz, kind);
+    const blob = await buildExportBlob(quiz, kind, customTitle ? { title: customTitle } : undefined);
     const file: ExportFileRecord = {
       id: newId("export"),
       batch_id: batchId,
+      custom_title: customTitle,
+      blob,
       kind,
-      filename: exportFilename(kind),
+      filename: exportFilename(kind, customTitle),
       download_url: "",
       is_current: true,
       created_at: nowIso(),
@@ -1464,7 +1759,7 @@ export async function createExports(quizId: string) {
   quiz.updated_at = nowIso();
   persist(true);
   const toDto = (file: ExportFileRecord): ExportFileDto => {
-    const { batch_id: _batch, ...dto } = file;
+    const { batch_id: _batch, custom_title: _title, blob: _blob, ...dto } = file;
     return clone(dto);
   };
   return { student: toDto(records[0]), answer: toDto(records[1]) };

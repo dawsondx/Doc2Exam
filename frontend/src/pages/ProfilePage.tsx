@@ -14,11 +14,12 @@ import {
   type ByokSettings,
   type ByokStatus,
 } from "../public/aiClient";
-import { EngineError, PUBLIC_PROFILE_ID } from "../public/model";
+import { EngineError, PUBLIC_LIMITS, PUBLIC_PROFILE_ID } from "../public/model";
 import { useWorkflow } from "../store";
 import { useToast } from "../components/ui/toast";
 import { Badge, Card, Input, Label, Select } from "../components/ui/primitives";
 import { Button } from "../components/ui/button";
+import { ConfirmDialog, formatImpactCounts } from "../components/ui/dialog";
 import { Icon } from "../components/ui/icons";
 import { EmptyState, PageHeader, Notice, SectionHeading } from "../components/ui/layout";
 import type { AIProfileDto } from "../types/api";
@@ -71,6 +72,7 @@ function formFrom(settings: ByokSettings): ByokForm {
     base_url: settings.base_url,
     model: settings.model,
     remember: settings.remember,
+    concurrency: settings.concurrency ?? PUBLIC_LIMITS.defaultConcurrency,
     api_key: "",
   };
 }
@@ -89,7 +91,7 @@ function shortTime(iso: string): string {
 }
 
 function PublicProfilePage() {
-  const { refreshProfiles, consentId, setConsentId, goto } = useWorkflow();
+  const { documents, selectedDocumentIds, refreshProfiles, consentId, setConsentId, goto } = useWorkflow();
   const { push } = useToast();
   const [status, setStatus] = useState<ByokStatus>(() => getByokStatus());
   const [form, setForm] = useState<ByokForm>(() => formFrom(getByokSettings()));
@@ -205,6 +207,9 @@ function PublicProfilePage() {
   const preset = PROVIDER_PRESETS.find((item) => item.id === form.preset) ?? PROVIDER_PRESETS[0];
   const showForm = !status.mock && (!status.ready || editing);
   const ready = status.ready;
+  const hasReadySelectedDoc = documents.some(
+    (doc) => doc.parse_status === "ready" && selectedDocumentIds.includes(doc.id),
+  );
   const canContinue = ready && Boolean(consentId) && !editing;
   const testLabel = status.probe_error
     ? "上次测试失败"
@@ -305,6 +310,15 @@ function PublicProfilePage() {
               >
                 {PROVIDER_PRESETS.map((item) => (
                   <option key={item.id} value={item.id}>{item.label}</option>
+                ))}
+              </Select>
+            </div>
+            <div>
+              <Label htmlFor="byok-concurrency">同时生成题数（限流时可调低）</Label>
+              <Select id="byok-concurrency" value={form.concurrency}
+                onChange={(event) => setForm({ ...form, concurrency: Number(event.target.value) })}>
+                {Array.from({ length: PUBLIC_LIMITS.maxConcurrency }, (_, i) => (
+                  <option key={i} value={i + 1}>{i + 1} 题{i + 1 === PUBLIC_LIMITS.defaultConcurrency ? "（默认）" : ""}</option>
                 ))}
               </Select>
             </div>
@@ -476,10 +490,22 @@ function PublicProfilePage() {
               {editing && ready ? "保存配置后可继续" : !ready ? "先连接 AI 服务" : "确认发送范围后可继续"}
             </span>
           )}
-          <Button disabled={!canContinue} onClick={() => goto(2)}>
-            下一步:配置题目
-            <Icon name="arrowRight" size={16} />
-          </Button>
+          {canContinue && !hasReadySelectedDoc && (
+            <span className="text-[length:var(--text-xs)] text-[var(--color-muted)]">
+              AI 已就绪，请先上传并勾选文档
+            </span>
+          )}
+          {canContinue && !hasReadySelectedDoc ? (
+            <Button onClick={() => goto(0)}>
+              去上传文档
+              <Icon name="arrowRight" size={16} />
+            </Button>
+          ) : (
+            <Button disabled={!canContinue} onClick={() => goto(2)}>
+              下一步:配置题目
+              <Icon name="arrowRight" size={16} />
+            </Button>
+          )}
         </div>
       </div>
     </section>
@@ -488,6 +514,7 @@ function PublicProfilePage() {
 
 function PrivateProfilePage() {
   const {
+    documents, selectedDocumentIds,
     profiles, refreshProfiles, activeProfileId, setActiveProfileId,
     consentId, setConsentId, goto,
   } = useWorkflow();
@@ -495,10 +522,20 @@ function PrivateProfilePage() {
   const [formMode, setFormMode] = useState<"create" | "edit" | null>(null);
   const [advanced, setAdvanced] = useState(false);
   const [probing, setProbing] = useState(false);
+  const [deletingProfile, setDeletingProfile] = useState(false);
+  const [deleteImpact, setDeleteImpact] = useState<{
+    id: string;
+    name: string;
+    counts: Record<string, number>;
+    token: string;
+  } | null>(null);
   const [form, setForm] = useState(EMPTY_FORM);
   const [consentInfo, setConsentInfo] = useState<{ fingerprint: string; host: string } | null>(null);
 
   const active = profiles.find((p) => p.id === activeProfileId) ?? null;
+  const hasReadySelectedDoc = documents.some(
+    (doc) => doc.parse_status === "ready" && selectedDocumentIds.includes(doc.id),
+  );
 
   useEffect(() => {
     setConsentId(null);
@@ -616,13 +653,27 @@ function PrivateProfilePage() {
     }
   }
 
-  async function removeActive() {
+  async function requestRemoveActive() {
     if (!active) return;
     try {
       const impact = await api.profileDeletionImpact(active.id);
-      const detail = Object.entries(impact.counts).map(([key, value]) => `${value} ${key}`).join("、");
-      if (!window.confirm(`将删除配置“${active.name}”,并处理 ${detail}。历史试卷保留,确认继续?`)) return;
-      await api.deleteProfile(active.id, impact.deletion_token);
+      setDeleteImpact({
+        id: active.id,
+        name: active.name,
+        counts: impact.counts,
+        token: impact.deletion_token,
+      });
+    } catch (error) {
+      push({ tone: "danger", message: error instanceof ApiError ? `${error.message}(${error.action})` : "查询影响范围失败" });
+    }
+  }
+
+  async function confirmRemoveActive() {
+    if (!deleteImpact) return;
+    setDeletingProfile(true);
+    try {
+      await api.deleteProfile(deleteImpact.id, deleteImpact.token);
+      setDeleteImpact(null);
       setConsentId(null);
       setActiveProfileId(null);
       setFormMode(null);
@@ -630,6 +681,8 @@ function PrivateProfilePage() {
       push({ tone: "success", message: "AI 配置已删除,历史试卷仍保留" });
     } catch (error) {
       push({ tone: "danger", message: error instanceof ApiError ? `${error.message}(${error.action})` : "删除失败" });
+    } finally {
+      setDeletingProfile(false);
     }
   }
 
@@ -874,7 +927,7 @@ function PrivateProfilePage() {
               <Icon name="pen" size={14} />
               编辑配置
             </Button>
-            <Button variant="danger" onClick={() => void removeActive()}>
+            <Button variant="danger" onClick={() => void requestRemoveActive()}>
               <Icon name="trash" size={14} />
               删除配置
             </Button>
@@ -934,6 +987,27 @@ function PrivateProfilePage() {
         </div>
       )}
 
+      <ConfirmDialog
+        open={Boolean(deleteImpact)}
+        title="确认删除 AI 配置"
+        tone="danger"
+        confirmLabel="确认删除"
+        cancelLabel="取消"
+        loading={deletingProfile}
+        onConfirm={() => void confirmRemoveActive()}
+        onCancel={() => setDeleteImpact(null)}
+        description={
+          deleteImpact ? (
+            <>
+              <p>将删除配置「{deleteImpact.name}」并移除对应密钥凭据，历史试卷仍会保留。</p>
+              <p className="text-[length:var(--text-xs)] text-[var(--color-muted)]">
+                影响范围：{formatImpactCounts(deleteImpact.counts)}。
+              </p>
+            </>
+          ) : null
+        }
+      />
+
       <div className="flex flex-col gap-3 border-t border-[var(--color-rule-strong)] pt-5 sm:flex-row sm:items-center sm:justify-between">
         <Button variant="secondary" onClick={() => goto(0)}>上一步</Button>
         <div className="flex flex-wrap items-center gap-3">
@@ -942,10 +1016,22 @@ function PrivateProfilePage() {
               测试通过并确认发送范围后可继续
             </span>
           )}
-          <Button disabled={!active?.compatible || !consentId} onClick={() => goto(2)}>
-            下一步:配置题目
-            <Icon name="arrowRight" size={16} />
-          </Button>
+          {active?.compatible && consentId && !hasReadySelectedDoc && (
+            <span className="text-[length:var(--text-xs)] text-[var(--color-muted)]">
+              AI 已就绪，请先上传并勾选文档
+            </span>
+          )}
+          {active?.compatible && consentId && !hasReadySelectedDoc ? (
+            <Button onClick={() => goto(0)}>
+              去上传文档
+              <Icon name="arrowRight" size={16} />
+            </Button>
+          ) : (
+            <Button disabled={!active?.compatible || !consentId} onClick={() => goto(2)}>
+              下一步:配置题目
+              <Icon name="arrowRight" size={16} />
+            </Button>
+          )}
         </div>
       </div>
     </section>

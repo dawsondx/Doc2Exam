@@ -6,6 +6,7 @@ import { useWorkflow } from "../store";
 import { useToast } from "../components/ui/toast";
 import { Badge, Card, Checkbox } from "../components/ui/primitives";
 import { Button } from "../components/ui/button";
+import { ConfirmDialog, formatImpactCounts } from "../components/ui/dialog";
 import { Icon } from "../components/ui/icons";
 import { PageHeader, SectionHeading, Stat } from "../components/ui/layout";
 import type { DocumentDto } from "../types/api";
@@ -24,6 +25,7 @@ export function UploadPage() {
   const [uploading, setUploading] = useState(false);
   const [details, setDetails] = useState<Record<string, DocumentDto>>({});
   const inputRef = useRef<HTMLInputElement>(null);
+  const [deleting, setDeleting] = useState(false);
   const [impact, setImpact] = useState<{
     id: string;
     can_delete: boolean;
@@ -100,6 +102,7 @@ export function UploadPage() {
 
   async function confirmDelete() {
     if (!impact || !impact.token) return;
+    setDeleting(true);
     try {
       await api.deleteDocument(impact.id, impact.token);
       push({ tone: "success", message: "文档及解析数据已删除" });
@@ -110,6 +113,8 @@ export function UploadPage() {
         tone: "danger",
         message: error instanceof ApiError ? `${error.message}(${error.action})` : "删除失败",
       });
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -320,57 +325,61 @@ export function UploadPage() {
         </div>
       )}
 
-      {impact && (
-        <Card
-          role="dialog"
-          aria-label="删除确认"
-          className="border-[var(--color-danger)]/40"
-        >
-          <div className="flex items-start gap-3">
-            <span className="flex size-9 shrink-0 items-center justify-center border border-[var(--color-danger)]/35 bg-[#f5e6e0] text-[var(--color-danger)]">
-              <Icon name="alert" size={16} />
-            </span>
-            <div className="min-w-0 flex-1">
-              <h3 className="font-[family-name:var(--font-display)] text-base font-semibold">删除前确认</h3>
-              <p className="mt-2 text-[length:var(--text-sm)] leading-6 text-[var(--color-neutral)]">{impact.message}</p>
+      <ConfirmDialog
+        open={Boolean(impact)}
+        title={impact?.can_delete ? "确认删除文档" : "无法删除该文档"}
+        tone={impact?.can_delete ? "danger" : "warning"}
+        confirmLabel="确认删除"
+        cancelLabel={impact?.can_delete ? "取消" : "知道了"}
+        showConfirm={Boolean(impact?.can_delete)}
+        loading={deleting}
+        onConfirm={() => void confirmDelete()}
+        onCancel={() => setImpact(null)}
+        description={
+          impact ? (
+            <>
+              <p>{impact.message}</p>
               {!impact.can_delete ? (
-                <p className="mt-2 text-[length:var(--text-sm)] leading-6 text-[var(--color-danger)]">
+                <p className="text-[var(--color-danger)]">
                   该文档仍被 {impact.blocking.length} 份历史试卷引用，需先删除对应试卷后才能删除文档。
                 </p>
               ) : (
-                <p className="mt-2 text-[length:var(--text-xs)] leading-5 text-[var(--color-muted)]">
-                  将删除：{impact.counts.source_blocks} 个文本块、{impact.counts.parse_jobs} 个解析任务、
-                  {impact.counts.extraction_jobs} 个抽取任务及 {impact.counts.unfrozen_knowledge_points} 个未冻结考点。
+                <p className="text-[length:var(--text-xs)] text-[var(--color-muted)]">
+                  将一并删除：{formatImpactCounts(impact.counts)}。
                 </p>
               )}
-              <div className="mt-4 flex gap-2">
-                {impact.can_delete && (
-                  <Button variant="danger" onClick={() => void confirmDelete()}>
-                    确认删除
-                  </Button>
-                )}
-                <Button variant="secondary" onClick={() => setImpact(null)}>
-                  {impact.can_delete ? "取消" : "知道了"}
-                </Button>
-              </div>
-            </div>
-          </div>
-        </Card>
-      )}
+            </>
+          ) : null
+        }
+      />
 
       <div className="flex flex-col gap-3 border-t border-[var(--color-rule-strong)] pt-5 sm:flex-row sm:items-center sm:justify-between">
-        <p className="flex items-center gap-2 text-[length:var(--text-sm)] text-[var(--color-muted)]">
+        <p
+          className={
+            "flex items-center gap-2 text-[length:var(--text-sm)] " +
+            (readyCount > 0 && selectedCount === 0
+              ? "text-[var(--color-warning)]"
+              : "text-[var(--color-muted)]")
+          }
+        >
           <span
             aria-hidden="true"
             className={
               "size-[5px] " +
-              (readyCount > 0 ? "bg-[var(--color-success)]" : "bg-[var(--color-muted)]")
+              (selectedCount > 0
+                ? "bg-[var(--color-success)]"
+                : readyCount > 0
+                  ? "bg-[var(--color-warning)]"
+                  : "bg-[var(--color-muted)]")
             }
           />
-          已就绪 {readyCount} 个文档
-          {readyCount === 0 ? " — 上传并等待解析完成后进入下一步" : ""}
+          {readyCount === 0
+            ? "已就绪 0 个文档 — 请先上传并等待解析完成"
+            : selectedCount === 0
+              ? `已就绪 ${readyCount} 个文档 — 请至少勾选 1 份文档用于出题`
+              : `已选择 ${selectedCount} / ${readyCount} 份就绪文档用于出题`}
         </p>
-        <Button disabled={readyCount === 0} onClick={() => goto(1)}>
+        <Button disabled={selectedCount === 0} onClick={() => goto(1)}>
           下一步:选择 AI 配置
           <Icon name="arrowRight" size={16} />
         </Button>

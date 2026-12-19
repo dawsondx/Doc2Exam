@@ -99,9 +99,12 @@ export interface ExportFileDto {
 export const listExports = (quizId: string) =>
   apiGet<{ items: { batch_id: string; files: ExportFileDto[]; is_current: boolean }[] }>(
     `/api/quiz-records/${quizId}/exports`);
-export const createExports = (quizId: string) =>
+export const createExports = (quizId: string, options?: { title?: string }) =>
   apiPost<{ student: ExportFileDto; answer: ExportFileDto }>(
-    `/api/quiz-records/${quizId}/exports`, undefined, true);
+    `/api/quiz-records/${quizId}/exports`,
+    options?.title?.trim() ? { title: options.title.trim() } : undefined,
+    true,
+  );
 export const quizDeletionImpact = (id: string) =>
   apiGet<{ counts: Record<string, number>; deletion_token: string; message: string }>(
     `/api/quiz-records/${id}/deletion-impact`);

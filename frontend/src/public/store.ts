@@ -6,6 +6,20 @@ const KEY = "state";
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 let memoryState: PublicState | null = null;
+let writeChain: Promise<void> = Promise.resolve();
+let pendingSnapshot: PublicState | null = null;
+let flushing = false;
+
+function snapshotOf(state: PublicState): PublicState {
+  if (typeof structuredClone === "function") {
+    try {
+      return structuredClone(state);
+    } catch {
+      // Fallback to JSON clone if non-cloneable fields ever appear.
+    }
+  }
+  return JSON.parse(JSON.stringify(state)) as PublicState;
+}
 
 function openDb(): Promise<IDBDatabase | null> {
   if (dbPromise) return dbPromise;
@@ -48,23 +62,41 @@ export async function loadState(): Promise<PublicState> {
 
 export async function saveState(state: PublicState): Promise<void> {
   memoryState = state;
-  const db = await openDb();
-  if (!db) return;
-  await new Promise<void>((resolve) => {
+  pendingSnapshot = snapshotOf(state);
+  if (flushing) {
+    return writeChain;
+  }
+  flushing = true;
+  writeChain = writeChain.then(async () => {
     try {
-      const tx = db.transaction(STORE_NAME, "readwrite");
-      tx.objectStore(STORE_NAME).put(state, KEY);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
-    } catch {
-      resolve();
+      while (pendingSnapshot) {
+        const snapshot = pendingSnapshot;
+        pendingSnapshot = null;
+        const db = await openDb();
+        if (!db) continue;
+        await new Promise<void>((resolve) => {
+          try {
+            const tx = db.transaction(STORE_NAME, "readwrite");
+            tx.objectStore(STORE_NAME).put(snapshot, KEY);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+            tx.onabort = () => resolve();
+          } catch {
+            resolve();
+          }
+        });
+      }
+    } finally {
+      flushing = false;
     }
   });
+  return writeChain;
 }
 
 export async function clearState(): Promise<void> {
   memoryState = emptyState();
+  pendingSnapshot = null;
+  await writeChain;
   const db = await openDb();
   if (!db) return;
   await new Promise<void>((resolve) => {

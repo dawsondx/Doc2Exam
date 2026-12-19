@@ -69,13 +69,13 @@ export function validateQuestion(input: ValidationInput): ValidationResult {
       }
       const lengths = options.map((option) => option.length).sort((a, b) => a - b);
       if (lengths[0] > 0 && lengths[3] / lengths[0] > 1.8 && lengths[3] - lengths[0] > 4) {
-        issues.push({
+        warnings.push({
           code: "OPTIONS_LENGTH_IMBALANCE",
-          message: "最长与最短选项字符数之比超过 1.8。",
-          severity: "blocking",
+          message: "最长与最短选项字符数之比超过 1.8，建议人工确认干扰项长度是否均衡。",
+          severity: "warning",
         });
       }
-      const letterIndex = "ABCD".indexOf((input.answer ?? "").toUpperCase());
+      const letterIndex = input.answer?.length === 1 ? "ABCD".indexOf(input.answer.toUpperCase()) : -1;
       const content = input.answer_content ?? (letterIndex >= 0 ? options[letterIndex] : "");
       const matches = normalized.filter((option) => option === normalizeText(content));
       if (matches.length !== 1) {
@@ -100,7 +100,11 @@ export function validateQuestion(input: ValidationInput): ValidationResult {
       }
     }
     const stem = (input.stem ?? "").trim();
-    if (FORBIDDEN_STEM_HINTS.some((hint) => stem.includes(hint)) || stem.endsWith("?")) {
+    if (
+      FORBIDDEN_STEM_HINTS.some((hint) => stem.includes(hint)) ||
+      stem.endsWith("?") ||
+      stem.endsWith("？")
+    ) {
       issues.push({ code: "STEM_NOT_STATEMENT", message: "判断题题干必须是陈述句。", severity: "blocking" });
     }
   } else {

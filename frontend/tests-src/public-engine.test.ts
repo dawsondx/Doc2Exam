@@ -1,0 +1,143 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import * as engine from "../src/public/engine";
+import { clearState } from "../src/public/store";
+import { EngineError, PUBLIC_PROFILE_ID, type AiTask } from "../src/public/model";
+import { buildExportPreview, verifyStudentExport } from "../src/public/exportDocx";
+import { validateQuestion } from "../src/public/validate";
+
+vi.mock("../src/public/parse", () => ({}));
+
+beforeEach(async () => {
+  vi.stubGlobal("fetch", vi.fn(() => { throw new Error("禁止网络请求"); }));
+  engine.resetEngineForTests();
+  await clearState();
+  const state = await engine.ensureState();
+  for (let i = 0; i < 8; i++) {
+    state.points.push({
+      id: String(i), extraction_job_id: "e", document_id: "doc", source_block_id: "s" + i,
+      content: "本条规定要求及时向部门报告" + i, bloom_level: "remember", category: "职责",
+      eligible_types: ["true_false", "single_choice"], selected: true, selectable: true,
+      requires_source_review: true, created_at: null,
+    });
+  }
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  engine.resetEngineForTests();
+});
+
+function response(task: AiTask) {
+  if (task.kind !== "question") throw new Error("非出题请求");
+  return { stem: task.point_content, answer: task.target_answer ? "正确" : "错误", explanation: "规定要求及时报告。" };
+}
+
+function start(count: number, hooks: engine.EngineRuntimeHooks) {
+  engine.configureEngineRuntime(hooks);
+  const consent = engine.createConsent(PUBLIC_PROFILE_ID).id;
+  const result = engine.createGenerationJob({
+    question_config: { true_false: count, single_choice: 0, fill_blank: 0 },
+    selected_point_ids: Array.from({ length: 8 }, (_, i) => String(i)), consent_id: consent,
+  });
+  return { job: () => engine.getJob(result.job_id), quiz: () => engine.getQuizRecord(result.quiz_record_id), consent };
+}
+
+it("默认三路并发，乱序完成仍保持题号、计数和考点唯一", async () => {
+  const pending: (() => void)[] = [];
+  const { job, quiz } = start(5, { aiCaller: (task) => new Promise((resolve) => pending.push(() => resolve(response(task)))) });
+  expect(pending).toHaveLength(3);
+  for (const n of [2, 3, 1, 4, 0]) {
+    const previous = job().current;
+    pending[n]();
+    await vi.waitFor(() => expect(job().current).toBe(previous + 1));
+  }
+  expect(job()).toMatchObject({ status: "completed", current: 5, total: 5 });
+  const questions = quiz().questions!;
+  expect(questions.map((q) => q.slot_number)).toEqual([1, 2, 3, 4, 5]);
+  expect(new Set(questions.map((q) => q.knowledge_point_id)).size).toBe(5);
+});
+
+it("限流按 Retry-After 或指数退避，重试有界且其他题继续完成", async () => {
+  vi.useFakeTimers();
+  let calls = 0;
+  const sleep = vi.fn(async (ms: number) => { vi.advanceTimersByTime(ms); });
+  const { job, quiz } = start(2, {
+    concurrency: 1, sleep,
+    aiCaller: async (task) => {
+      if (++calls <= 5) throw new EngineError(429, "AI_UPSTREAM_BUSY", "限流", "", calls === 1 ? 60000 : undefined);
+      return response(task);
+    },
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(sleep.mock.calls.map(([ms]) => Math.floor(ms / 1000))).toEqual([30, 2, 4, 8, 16]);
+  expect(calls).toBe(6);
+  expect(job()).toMatchObject({ status: "partial", current: 2, failed_count: 1 });
+  expect(quiz().progress).toMatchObject({ missing: 1, unreviewed: 1, export_ready: false });
+});
+
+it("取消后不再调度且丢弃在途结果", async () => {
+  const pending: (() => void)[] = [];
+  const { job, quiz } = start(5, { concurrency: 2, aiCaller: (task) => new Promise((resolve) => pending.push(() => resolve(response(task)))) });
+  expect(pending).toHaveLength(2);
+  engine.cancelJob(job().id);
+  pending.forEach((resolve) => resolve());
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(pending).toHaveLength(2);
+  expect(job()).toMatchObject({ status: "cancelled", current: 0 });
+  expect(quiz().questions!.every((q) => !q.stem)).toBe(true);
+});
+
+it("人工修改判断答案、驳回、补题和批量确认不绕过复核", async () => {
+  const { job, quiz, consent } = start(3, { aiCaller: async (task) => response(task) });
+  await vi.waitFor(() => expect(job().status).toBe("completed"));
+  const [first, second, third] = quiz().questions!;
+  const answer = first.answer === "正确" ? "错误" : "正确";
+  expect(engine.patchQuestion(first.id, { answer })).toMatchObject({ answer, validation_state: "passed" });
+  engine.reviewQuestion(second.id, "reject");
+  expect(quiz().progress?.missing).toBe(1);
+  expect(() => engine.bulkReview(quiz().id, [first.id, second.id])).toThrow();
+  expect(quiz().progress?.approved).toBe(0);
+  await expect(engine.createExports(quiz().id)).rejects.toMatchObject({ code: "EXPORT_NOT_READY" });
+  const fill = engine.fillMissing(quiz().id, consent);
+  await vi.waitFor(() => expect(engine.getJob(fill.job_id).status).toBe("completed"));
+  expect(quiz().questions!.map((q) => q.attempt_count)).toEqual([1, 2, 1]);
+  expect(new Set(quiz().questions!.map((q) => q.knowledge_point_id)).size).toBe(3);
+  engine.bulkReview(quiz().id, [first.id, second.id, third.id]);
+  expect(quiz().progress?.export_ready).toBe(true);
+  engine.deleteQuestion(first.id);
+  expect(quiz().progress?.export_ready).toBe(false);
+  expect(() => engine.patchQuestion(first.id, { stem: "手填" })).toThrow();
+  expect(() => engine.patchQuestion(first.id, { knowledge_point_id: "外部" })).toThrow();
+});
+
+it("中英文问句均拦截，单选长度只警告，未指定答案不能默认匹配 A", () => {
+  const base = { stem: "员工应按规定及时向部门报告", explanation: "规定要求及时报告。",
+    point_content: "", block_text: "", acceptable_answers: null };
+  for (const ending of ["?", "？"]) {
+    const result = validateQuestion({ ...base, question_type: "true_false", stem: base.stem + ending,
+      answer: "正确", options: null });
+    expect(result.issues.map((i) => i.code)).toContain("STEM_NOT_STATEMENT");
+  }
+  const single = { ...base, question_type: "single_choice" as const,
+    options: ["甲", "乙", "丙", "应当向主管部门及时报告"], answer: null };
+  const result = validateQuestion({ ...single, answer_content: "乙" });
+  expect(result.passed).toBe(true);
+  expect(result.warnings).toContainEqual(expect.objectContaining({ code: "OPTIONS_LENGTH_IMBALANCE", severity: "warning" }));
+  expect(validateQuestion(single).passed).toBe(false);
+});
+
+it("标题和正文可以含答案侧词语，答案专属段落或标记不能混入题目版", async () => {
+  const { job, quiz } = start(1, { aiCaller: async (task) => response(task) });
+  await vi.waitFor(() => expect(job().status).toBe("completed"));
+  const record = quiz();
+  record.documents = ["答案及出处解析.docx"];
+  record.questions![0].stem = "解析和出处应当如何填写？";
+  record.questions![0].explanation = "SENTINEL-PRIVATE";
+  const student = buildExportPreview(record, "student", { title: "解析训练" });
+  expect(student.title).toBe("解析训练");
+  expect(buildExportPreview(record, "answer").title).toBe("AI出题精灵 · 试题（答案版）");
+  expect(() => verifyStudentExport(record, student)).not.toThrow();
+  expect(() => verifyStudentExport(record, buildExportPreview(record, "answer"))).toThrow();
+  expect(() => verifyStudentExport(record, { ...student, fullText: student.fullText + "SENTINEL-PRIVATE" })).toThrow();
+});

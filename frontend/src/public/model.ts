@@ -37,6 +37,8 @@ export const PUBLIC_LIMITS = {
   chunkTokens: 4_000,
   maxExtractionChars: 24_000,
   maxStoredDocuments: 9,
+  defaultConcurrency: 3,
+  maxConcurrency: 6,
 } as const;
 
 export const DEFAULT_CONFIG = { single_choice: 6, true_false: 3, fill_blank: 3 };
@@ -72,6 +74,8 @@ export interface JobPayload {
   point_ids?: string[];
   question_config?: QuestionConfig;
   consent_id?: string;
+  profile_fingerprint?: string;
+  completed_slots?: number[];
   question_id?: string;
   target_question_count?: number;
   mode?: "full" | "fill" | "regenerate";
@@ -83,6 +87,8 @@ export interface StoredJob extends JobDto {
 
 export interface ExportFileRecord extends ExportFileDto {
   batch_id: string;
+  custom_title?: string;
+  blob?: Blob;
 }
 
 export interface PublicState {
@@ -111,12 +117,20 @@ export class EngineError extends Error {
   status: number;
   code: string;
   action: string;
+  retryAfterMs?: number;
 
-  constructor(status: number, code: string, message: string, action = "请重试") {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    action = "请重试",
+    retryAfterMs?: number,
+  ) {
     super(message);
     this.status = status;
     this.code = code;
     this.action = action;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -165,6 +179,7 @@ export function clampConfig(raw: unknown): QuestionConfig {
 }
 
 export interface PublicAiSummary {
+  concurrency?: number;
   provider_label: string;
   base_url: string;
   model: string;
@@ -185,7 +200,7 @@ export function publicProfile(summary: PublicAiSummary): AIProfileDto {
     api_mode: "chat_completions",
     context_window: 32768,
     max_output_tokens: 4096,
-    max_concurrency: 1,
+    max_concurrency: summary.concurrency ?? PUBLIC_LIMITS.defaultConcurrency,
     input_price_per_million: null,
     output_price_per_million: null,
     price_currency: "USD",

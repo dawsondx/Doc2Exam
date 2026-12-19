@@ -1,13 +1,22 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import * as api from "../api/endpoints";
 import { ApiError } from "../api/client";
 import { useWorkflow } from "../store";
 import { useToast } from "../components/ui/toast";
 import { Badge, Card, Input, Label, Progress, Select, Textarea } from "../components/ui/primitives";
 import { Button } from "../components/ui/button";
+import { ConfirmDialog } from "../components/ui/dialog";
 import { Icon } from "../components/ui/icons";
 import { EmptyState, Notice, PageHeader, Segmented } from "../components/ui/layout";
-import type { QuestionDto } from "../types/api";
+import type { FrozenPointDto, QuestionDto } from "../types/api";
+
+const TERMINAL_JOB_STATUSES = new Set([
+  "completed",
+  "partial",
+  "failed",
+  "cancelled",
+  "interrupted",
+]);
 
 const TYPE_LABELS: Record<string, string> = {
   single_choice: "单选", true_false: "判断", fill_blank: "填空",
@@ -34,29 +43,58 @@ function stateBadges(question: QuestionDto) {
 
 function displayedAnswer(question: QuestionDto) {
   if (question.question_type !== "single_choice") return question.answer;
-  const index = "ABCD".indexOf(question.answer ?? "");
+  const index = question.answer ? "ABCD".indexOf(question.answer) : -1;
   const option = index >= 0 ? question.options?.[index] : undefined;
   return option ? `${question.answer}. ${option}` : question.answer;
 }
 
-function QuestionCard({ question }: { question: QuestionDto }) {
-  const { quizRecordId, consentId, refreshQuiz, goto, setGenerationJobId } = useWorkflow();
-  const { push } = useToast();
-  const [editing, setEditing] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [expandedSource, setExpandedSource] = useState(false);
-  const [form, setForm] = useState({
+function buildEditForm(question: QuestionDto) {
+  const answerIndex = question.answer ? "ABCD".indexOf(question.answer.toUpperCase()) : -1;
+  const rawOptions = question.options ?? [];
+  const options = Array.from({ length: 4 }, (_, index) => rawOptions[index] ?? "");
+  return {
     stem: question.stem ?? "",
     explanation: question.explanation ?? "",
-    options: question.options ? [...question.options] : ["", "", "", ""],
-    answer_content:
-      question.question_type === "single_choice"
-        ? (question.options?.["ABCD".indexOf(question.answer ?? "A")] ?? "")
-        : "",
+    options,
+    correctIndex: answerIndex,
     answer: question.answer ?? (question.question_type === "true_false" ? "正确" : ""),
     acceptable_answers: (question.acceptable_answers ?? []).join("、"),
     knowledge_point_id: question.knowledge_point_id ?? "",
-  });
+  };
+}
+
+function QuestionCard({
+  question,
+  frozenPoints,
+  activeId,
+  regenerate,
+}: {
+  question: QuestionDto;
+  frozenPoints: FrozenPointDto[];
+  activeId: string | null;
+  regenerate: (question: QuestionDto) => void;
+}) {
+  const { quizRecordId, consentId, refreshQuiz } = useWorkflow();
+  const { push } = useToast();
+  const [editing, setEditing] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const regenerating = activeId === question.id;
+  const [expandedSource, setExpandedSource] = useState(false);
+  const [form, setForm] = useState(() => buildEditForm(question));
+
+  const orderedPoints = useMemo(() => {
+    const score = (point: FrozenPointDto) => {
+      const compatible = point.eligible_types.includes(question.question_type) ? 0 : 1;
+      const used = point.used ? 2 : 0;
+      return used + compatible;
+    };
+    return [...frozenPoints].sort((a, b) => score(a) - score(b));
+  }, [frozenPoints, question.question_type]);
+
+  function openEdit() {
+    setForm(buildEditForm(question));
+    setEditing(true);
+  }
 
   async function run(action: () => Promise<unknown>, success: string) {
     setBusy(true);
@@ -75,6 +113,9 @@ function QuestionCard({ question }: { question: QuestionDto }) {
   }
 
   const issues = question.validation_issues ?? [];
+  const needsPointSelection = !question.stem || !question.knowledge_point_id;
+  const canSaveEdit = (!needsPointSelection || Boolean(form.knowledge_point_id)) &&
+    (question.question_type !== "single_choice" || form.correctIndex >= 0);
 
   return (
     <Card className="relative overflow-hidden p-0">
@@ -93,6 +134,18 @@ function QuestionCard({ question }: { question: QuestionDto }) {
           </div>
           {stateBadges(question)}
         </div>
+
+        {regenerating && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mt-3 flex items-center gap-2.5 border-l-2 border-[var(--color-accent)] bg-[var(--color-accent-soft)]/50 px-3.5 py-2.5 text-[length:var(--text-xs)] text-[var(--color-ink)]"
+          >
+            <span className="live-dot shrink-0" aria-hidden="true" />
+            <span>
+              正在重新生成第 {question.slot_number} 题…</span>
+          </div>
+        )}
 
         {!editing && question.stem && (
           <div>
@@ -172,8 +225,6 @@ function QuestionCard({ question }: { question: QuestionDto }) {
               >
                 <Icon name="alert" size={13} className="mt-1 shrink-0" />
                 <span className="min-w-0">
-                  <span className="font-[family-name:var(--font-outlier)]">{issue.code}</span>
-                  <span className="mx-1.5 opacity-50">/</span>
                   {issue.message}
                 </span>
               </li>
@@ -217,32 +268,56 @@ function QuestionCard({ question }: { question: QuestionDto }) {
               />
             </div>
             {question.question_type === "single_choice" && (
-              <>
+              <fieldset className="space-y-2.5">
+                <legend className="mb-1.5 block text-[12px] font-medium tracking-[0.02em] text-[var(--color-neutral)]">
+                  选项与正确答案（点选单选按钮指定正确答案）
+                </legend>
                 <div className="grid gap-3 sm:grid-cols-2">
-                  {form.options.map((option, index) => (
-                    <div key={index}>
-                      <Label htmlFor={`opt-${question.id}-${index}`}>选项 {"ABCD"[index]}</Label>
-                      <Input
-                        id={`opt-${question.id}-${index}`}
-                        value={option}
-                        onChange={(e) => {
-                          const next = [...form.options];
-                          next[index] = e.target.value;
-                          setForm({ ...form, options: next });
-                        }}
-                      />
-                    </div>
-                  ))}
+                  {form.options.map((option, index) => {
+                    const letter = "ABCD"[index];
+                    const isCorrect = form.correctIndex === index;
+                    return (
+                      <div
+                        key={index}
+                        className={
+                          "rounded-[var(--radius-sm)] border p-2.5 transition-colors " +
+                          (isCorrect
+                            ? "border-[var(--color-accent)]/50 bg-[var(--color-accent-soft)]/40"
+                            : "border-[var(--color-rule)] bg-[var(--color-paper-hi)]/60")
+                        }
+                      >
+                        <div className="mb-1.5 flex items-center justify-between gap-2">
+                          <Label htmlFor={`opt-${question.id}-${index}`} className="mb-0">
+                            选项 {letter}
+                          </Label>
+                          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-[var(--color-ink)]">
+                            <input
+                              type="radio"
+                              name={`correct-${question.id}`}
+                              checked={isCorrect}
+                              onChange={() => setForm({ ...form, correctIndex: index })}
+                              aria-label={`将选项 ${letter} 设为正确答案`}
+                              className="size-4 cursor-pointer accent-[var(--color-accent)]"
+                            />
+                            <span className={isCorrect ? "text-[var(--color-accent)]" : "text-[var(--color-muted)]"}>
+                              {isCorrect ? "正确答案" : "设为答案"}
+                            </span>
+                          </label>
+                        </div>
+                        <Input
+                          id={`opt-${question.id}-${index}`}
+                          value={option}
+                          onChange={(e) => {
+                            const next = [...form.options];
+                            next[index] = e.target.value;
+                            setForm({ ...form, options: next });
+                          }}
+                        />
+                      </div>
+                    );
+                  })}
                 </div>
-                <div>
-                  <Label htmlFor={`ans-${question.id}`}>正确答案内容(与某一选项完全一致)</Label>
-                  <Input
-                    id={`ans-${question.id}`}
-                    value={form.answer_content}
-                    onChange={(e) => setForm({ ...form, answer_content: e.target.value })}
-                  />
-                </div>
-              </>
+              </fieldset>
             )}
             {question.question_type === "true_false" && (
               <div>
@@ -277,11 +352,35 @@ function QuestionCard({ question }: { question: QuestionDto }) {
                 </div>
               </>
             )}
-            {!question.knowledge_point_id && (
-              <p className="flex items-center gap-1.5 text-[length:var(--text-xs)] text-[var(--color-warning)]">
-                <Icon name="alert" size={13} />
-                空槽位手动填写需先在本页顶部“考点池”选择一个考点。
-              </p>
+            {needsPointSelection && (
+              <div>
+                <Label htmlFor={`point-${question.id}`}>关联考点（空槽位手填必选）</Label>
+                <Select
+                  id={`point-${question.id}`}
+                  value={form.knowledge_point_id}
+                  onChange={(e) => setForm({ ...form, knowledge_point_id: e.target.value })}
+                >
+                  <option value="">请选择本试卷冻结考点…</option>
+                  {orderedPoints.map((point) => {
+                    const summary =
+                      point.content.length > 56
+                        ? `${point.content.slice(0, 56)}…`
+                        : point.content;
+                    return (
+                      <option key={point.id} value={point.id} disabled={(point.used && point.id !== question.knowledge_point_id) || !point.eligible_types.includes(question.question_type)}>
+                        {point.used ? "[已用] " : !point.eligible_types.includes(question.question_type) ? "[题型不符] " : "[未用] "}
+                        {point.category} · {summary}
+                      </option>
+                    );
+                  })}
+                </Select>
+                {!form.knowledge_point_id && (
+                  <p className="mt-1.5 flex items-center gap-1.5 text-[length:var(--text-xs)] text-[var(--color-warning)]">
+                    <Icon name="alert" size={13} />
+                    空槽位手填须关联一个本试卷冻结考点，原文出处将由程序自动继承。
+                  </p>
+                )}
+              </div>
             )}
             <div>
               <Label htmlFor={`exp-${question.id}`}>解析</Label>
@@ -301,18 +400,19 @@ function QuestionCard({ question }: { question: QuestionDto }) {
           <>
             <Button
               loading={busy}
+              disabled={!canSaveEdit}
               onClick={() =>
                 void run(async () => {
                   const body: Record<string, unknown> = {
                     stem: form.stem,
                     explanation: form.explanation,
                   };
+                  if (needsPointSelection && form.knowledge_point_id) {
+                    body.knowledge_point_id = form.knowledge_point_id;
+                  }
                   if (question.question_type === "single_choice") {
                     body.options = form.options;
-                    body.answer_content =
-                      form.answer_content ||
-                      form.options["ABCD".indexOf(question.answer ?? "A")] ||
-                      "";
+                    body.answer_content = form.options[form.correctIndex] ?? "";
                   } else if (question.question_type === "true_false") {
                     body.answer = form.answer;
                   } else {
@@ -329,43 +429,27 @@ function QuestionCard({ question }: { question: QuestionDto }) {
             >
               保存(重新校验)
             </Button>
-            <Button variant="secondary" onClick={() => setEditing(false)}>取消</Button>
+            <Button variant="secondary" disabled={busy} onClick={() => setEditing(false)}>取消</Button>
           </>
         ) : (
           <>
-            <Button variant="secondary" onClick={() => setEditing(true)}>
+            <Button variant="secondary" disabled={regenerating} onClick={openEdit}>
               <Icon name="pen" size={14} />
-              编辑
+              {question.stem ? "编辑" : "手动填写"}
             </Button>
-            {question.stem && (
-              <Button
-                variant="secondary"
-                loading={busy}
-                disabled={!consentId}
-                onClick={() => {
-                  if (!consentId) return;
-                  setBusy(true);
-                  void api.regenerateQuestion(question.id, consentId)
-                    .then((result) => {
-                      setGenerationJobId(result.job_id);
-                      push({ tone: "success", message: "已开始重新生成,正在显示实时进度" });
-                      goto(5);
-                    })
-                    .catch((error: unknown) => push({
-                      tone: "danger",
-                      message: error instanceof ApiError ? `${error.message}(${error.action})` : "重新生成失败",
-                    }))
-                    .finally(() => setBusy(false));
-                }}
-              >
-                <Icon name="refresh" size={14} />
-                重新生成
-              </Button>
-            )}
+            <Button
+              variant="secondary"
+              loading={regenerating}
+              disabled={!consentId || busy || Boolean(activeId)}
+              onClick={() => regenerate(question)}
+            >
+              <Icon name="refresh" size={14} />
+              {question.stem ? "重新生成" : "生成本题"}
+            </Button>
             <Button
               variant="secondary"
               loading={busy}
-              disabled={question.validation_state !== "passed"}
+              disabled={regenerating || question.validation_state !== "passed"}
               onClick={() => void run(() => api.reviewQuestion(question.id, "approve"), "已通过复核")}
             >
               <Icon name="check" size={14} />
@@ -374,7 +458,7 @@ function QuestionCard({ question }: { question: QuestionDto }) {
             <Button
               variant="danger"
               loading={busy}
-              disabled={question.review_state === "rejected"}
+              disabled={regenerating || question.review_state === "rejected"}
               onClick={() => void run(() => api.reviewQuestion(question.id, "reject"), "已驳回,槽位计为缺失")}
             >
               <Icon name="x" size={14} />
@@ -383,7 +467,7 @@ function QuestionCard({ question }: { question: QuestionDto }) {
             <Button
               variant="ghost"
               loading={busy}
-              disabled={!question.stem}
+              disabled={regenerating || !question.stem}
               onClick={() => void run(() => api.deleteQuestion(question.id), "已清空槽位")}
             >
               <Icon name="trash" size={14} />
@@ -397,35 +481,95 @@ function QuestionCard({ question }: { question: QuestionDto }) {
 }
 
 export function ReviewPage() {
-  const { quiz, quizRecordId, refreshQuiz, consentId, goto, setGenerationJobId } = useWorkflow();
+  const { quiz, quizRecordId, refreshQuiz, refreshJobs, consentId, goto, setGenerationJobId } = useWorkflow();
   const { push } = useToast();
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [regenJob, setRegenJob] = useState<{ id: string; slot: number } | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
+  const [confirmBulkOpen, setConfirmBulkOpen] = useState(false);
   const [filter, setFilter] = useState<"all" | "pending" | "approved" | "issues" | "missing">("all");
 
   useEffect(() => {
     if (quizRecordId) void refreshQuiz(quizRecordId);
   }, [quizRecordId, refreshQuiz]);
 
+  async function regenerate(question: QuestionDto) {
+    if (!consentId || activeId) return;
+    setActiveId(question.id);
+    try {
+      const result = await api.regenerateQuestion(question.id, consentId);
+      setRegenJob({ id: result.job_id, slot: question.slot_number });
+    } catch (error) {
+      setActiveId(null);
+      push({ tone: "danger", message: error instanceof ApiError ? error.message : "重新生成失败，请重试" });
+    }
+  }
+
+  // 筛选会卸载题卡，轮询由复核页持有，保证结果仍能写回。
+  useEffect(() => {
+    if (!regenJob || !quizRecordId) return;
+    let alive = true;
+    let failures = 0;
+    let timer: number | undefined;
+    async function poll() {
+      if (!regenJob || !quizRecordId) return;
+      try {
+        const job = await api.getJob(regenJob.id);
+        if (!alive) return;
+        if (!TERMINAL_JOB_STATUSES.has(job.status)) {
+          failures = 0;
+          timer = window.setTimeout(poll, 500);
+          return;
+        }
+        await refreshQuiz(quizRecordId);
+        if (!alive) return;
+        void refreshJobs();
+        if (job.status === "completed") {
+          push({ tone: "success", message: "第 " + regenJob.slot + " 题已就地重新生成，请重新复核" });
+        } else {
+          push({ tone: "warning", message: job.error?.message || "本题未完成重新生成，请检查任务状态或手动编辑" });
+        }
+      } catch {
+        if (!alive) return;
+        if (++failures < 4) {
+          timer = window.setTimeout(poll, 1000);
+          return;
+        }
+        push({ tone: "danger", message: "暂时无法获取重新生成结果，请刷新页面查看任务进度" });
+      }
+      setActiveId(null);
+      setRegenJob(null);
+    }
+    void poll();
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [regenJob, quizRecordId, refreshJobs, refreshQuiz, push]);
+
   const questions = quiz?.questions ?? [];
   const progress = quiz?.progress;
-  const passed = questions.filter((q) => q.validation_state === "passed" && q.review_state === "unreviewed");
+  const pending = (q: QuestionDto) => Boolean(q.stem) && q.validation_state === "passed" && q.review_state === "unreviewed";
+  const missing = (q: QuestionDto) => !q.stem || q.validation_state !== "passed" || q.review_state === "rejected";
   const visibleQuestions = questions.filter((question) => {
-    if (filter === "pending") return question.validation_state === "passed" && question.review_state === "unreviewed";
+    if (filter === "pending") return pending(question);
     if (filter === "approved") return question.review_state === "approved";
     if (filter === "issues") return question.validation_state === "failed" || question.review_state === "rejected";
-    if (filter === "missing") return !question.stem;
+    if (filter === "missing") return missing(question);
     return true;
   });
 
+  const passed = visibleQuestions.filter(pending);
+
   async function bulkApprove() {
     if (!quizRecordId || !passed.length) return;
-    if (!window.confirm(`确认一次通过 ${passed.length} 道已通过校验的题目?`)) return;
     setBulkBusy(true);
     try {
       await api.bulkReview(
         quizRecordId,
         passed.map((q) => q.id),
       );
+      setConfirmBulkOpen(false);
       await refreshQuiz(quizRecordId);
       push({ tone: "success", message: "批量通过完成" });
     } catch (error) {
@@ -527,7 +671,7 @@ export function ReviewPage() {
           action={
             <Button
               variant="secondary"
-              disabled={!consentId}
+              disabled={!consentId || Boolean(activeId)}
               onClick={() =>
                 void api
                   .fillMissing(quizRecordId, consentId ?? "")
@@ -559,14 +703,14 @@ export function ReviewPage() {
             onChange={setFilter}
             options={[
               { value: "all", label: "全部", count: questions.length },
-              { value: "pending", label: "待复核", count: passed.length },
+              { value: "pending", label: "待复核", count: questions.filter(pending).length },
               { value: "approved", label: "已通过", count: questions.filter((q) => q.review_state === "approved").length },
               { value: "issues", label: "有问题", count: questions.filter((q) => q.validation_state === "failed" || q.review_state === "rejected").length },
-              { value: "missing", label: "缺失", count: questions.filter((q) => !q.stem).length },
+              { value: "missing", label: "缺失", count: questions.filter(missing).length },
             ]}
           />
           {passed.length > 0 && (
-            <Button className="ml-auto" loading={bulkBusy} onClick={() => void bulkApprove()}>
+            <Button className="ml-auto" disabled={Boolean(activeId)} loading={bulkBusy} onClick={() => setConfirmBulkOpen(true)}>
               <Icon name="check" size={15} />
               批量通过待复核
             </Button>
@@ -576,11 +720,27 @@ export function ReviewPage() {
 
       <ul className="space-y-4" aria-label="题目列表">
         {visibleQuestions.map((question, index) => (
-          <li key={`${question.id}-${question.attempt_count}-${question.stem ?? "empty"}`} className="reveal" style={{ ["--i" as string]: Math.min(index, 8) }}>
-            <QuestionCard question={question} />
+          <li key={question.id} className="reveal" style={{ ["--i" as string]: Math.min(index, 8) }}>
+            <QuestionCard activeId={activeId} regenerate={regenerate} question={question} frozenPoints={quiz?.frozen_points ?? []} />
           </li>
         ))}
       </ul>
+
+      <ConfirmDialog
+        open={confirmBulkOpen}
+        title="确认批量通过复核"
+        tone="default"
+        confirmLabel="确认通过"
+        cancelLabel="取消"
+        loading={bulkBusy}
+        onConfirm={() => void bulkApprove()}
+        onCancel={() => setConfirmBulkOpen(false)}
+        description={
+          <p>
+            即将一次通过 {passed.length} 道已通过程序校验的待复核题目。通过后仍可随时返回编辑或驳回，确认继续吗？
+          </p>
+        }
+      />
 
       {questions.length === 0 && (
         <EmptyState
@@ -603,7 +763,7 @@ export function ReviewPage() {
 
       <div className="sticky bottom-0 z-20 flex flex-row items-stretch gap-2 border-t border-[var(--color-rule-strong)] bg-[var(--color-paper)] py-2.5 shadow-[0_-16px_28px_-28px_rgb(27_23_17_/_0.4)] sm:items-center sm:justify-between sm:gap-3 sm:py-3">
         <Button variant="secondary" className="flex-1 sm:flex-none" onClick={() => goto(5)}>上一步</Button>
-        <Button className="flex-1 sm:flex-none" disabled={!progress?.export_ready} onClick={() => goto(7)}>
+        <Button className="flex-1 sm:flex-none" disabled={!progress?.export_ready || Boolean(activeId)} onClick={() => goto(7)}>
           下一步:导出
           <Icon name="arrowRight" size={16} />
         </Button>

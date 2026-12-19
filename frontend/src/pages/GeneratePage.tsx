@@ -25,23 +25,29 @@ export function GeneratePage() {
   const { push } = useToast();
   const [job, setJob] = useState<JobDto | null>(null);
   const [starting, setStarting] = useState(false);
-  const { connected, events } = useJobEvents(generationJobId);
+  const [resuming, setResuming] = useState(false);
+  const [pollNonce, setPollNonce] = useState(0);
+  const { connected, events } = useJobEvents(generationJobId, pollNonce);
 
   const selectedPoints = points.filter((p) => p.selected).map((p) => p.id);
   const total =
     questionConfig.single_choice + questionConfig.true_false + questionConfig.fill_blank;
 
   useEffect(() => {
-    if (!generationJobId || (job && TERMINAL.includes(job.status))) return;
-    const timer = window.setInterval(() => {
-      api.getJob(generationJobId)
+    if (!generationJobId) return;
+    let alive = true;
+    let timer: number | undefined;
+    const poll = () => {
+      void api.getJob(generationJobId)
         .then(async (nextJob) => {
+          if (!alive) return;
           setJob(nextJob);
           if (TERMINAL.includes(nextJob.status)) {
             void refreshJobs();
             if (nextJob.quiz_record_id) {
               setQuizRecordId(nextJob.quiz_record_id);
               await refreshQuiz(nextJob.quiz_record_id);
+              if (!alive) return;
             }
             if (nextJob.status === "completed") {
               push({ tone: "success", message: "题目生成完成,已刷新复核结果" });
@@ -53,19 +59,29 @@ export function GeneratePage() {
               setGenerationJobId(null);
               showReview(nextJob.quiz_record_id);
             }
+            return;
           }
+          timer = window.setTimeout(poll, 800);
         })
-        .catch(() => undefined);
-    }, 800);
-    return () => clearInterval(timer);
-  }, [generationJobId, job, setQuizRecordId, refreshQuiz, refreshJobs, push, setGenerationJobId, showReview]);
+        .catch(() => {
+          if (alive) timer = window.setTimeout(poll, 800);
+        });
+    };
+    poll();
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [generationJobId, pollNonce, setQuizRecordId, refreshQuiz, refreshJobs, push, setGenerationJobId, showReview]);
 
   const latest = events[events.length - 1];
   const terminal = job ? TERMINAL.includes(job.status) : false;
   const progressTotal = job?.total || latest?.total || total;
   const readyCount = job?.current ?? latest?.current ?? 0;
-  const failedCount = events.filter((e) => e.message?.includes("未生成成功")).length;
-  const missingCount = Math.max(0, progressTotal - readyCount - failedCount);
+  const failedCount = job?.failed_count ?? events.filter((e) => e.message?.includes("未生成成功")).length;
+  const passedCount = isPublicMode ? Math.max(0, readyCount - failedCount) : readyCount;
+  const missingCount = Math.max(0, progressTotal - passedCount - (isPublicMode ? 0 : failedCount));
+  const stageMessage = job?.error?.message ?? (isPublicMode ? job?.stage : latest?.message);
   const percent = progressTotal ? Math.round((readyCount / progressTotal) * 100) : 0;
 
   async function start() {
@@ -89,6 +105,25 @@ export function GeneratePage() {
       });
     } finally {
       setStarting(false);
+    }
+  }
+
+  async function resume() {
+    if (!generationJobId) return;
+    setResuming(true);
+    try {
+      await api.resumeJob(generationJobId, consentId ?? undefined);
+      setJob(null);
+      setPollNonce((n) => n + 1);
+      void refreshJobs();
+      push({ tone: "info", message: "已从断点继续生成题目" });
+    } catch (error) {
+      push({
+        tone: "danger",
+        message: error instanceof ApiError ? `${error.message}(${error.action})` : "继续任务失败,请稍后再试",
+      });
+    } finally {
+      setResuming(false);
     }
   }
 
@@ -210,7 +245,7 @@ export function GeneratePage() {
 
           <div className="mt-5 grid gap-px border border-[var(--color-rule)] bg-[var(--color-rule)] sm:grid-cols-3">
             <div className="bg-[var(--color-paper-2)] p-4">
-              <Stat label="已完成" value={readyCount} unit="题" tone="success" />
+              <Stat label={isPublicMode ? "校验通过" : "已完成"} value={passedCount} unit="题" tone="success" />
             </div>
             <div className="bg-[var(--color-paper-2)] p-4">
               <Stat label="失败" value={failedCount} unit="题" tone={failedCount ? "danger" : "neutral"} />
@@ -220,14 +255,14 @@ export function GeneratePage() {
             </div>
           </div>
 
-          {latest?.message && (
+          {stageMessage && (
             <div className="mt-4 flex items-start gap-2 border-l-2 border-[var(--color-accent)] pl-3 text-[length:var(--text-sm)] text-[var(--color-neutral)]">
               <Icon name="activity" size={15} className="mt-1 shrink-0 text-[var(--color-accent)]" />
-              {latest.message}
+              {stageMessage}
             </div>
           )}
           <Notice tone="info" className="mt-4">
-            已保存进度：{isPublicMode ? "浏览器" : "后端"}每题提交成功后即持久化，刷新或中断可恢复。
+            {isPublicMode ? "浏览器" : "后端"}会逐题保存进度，刷新或中断后可继续。
           </Notice>
           <div className="mt-5 flex flex-wrap gap-2 border-t border-[var(--color-rule-strong)] pt-4">
             {!terminal ? (
@@ -235,10 +270,18 @@ export function GeneratePage() {
                 取消任务
               </Button>
             ) : (
-              <Button onClick={() => goto(6)}>
-                进入人工复核
-                <Icon name="arrowRight" size={16} />
-              </Button>
+              <>
+                {job?.status === "interrupted" && (
+                  <Button loading={resuming} onClick={() => void resume()}>
+                    <Icon name="refresh" size={16} />
+                    继续任务
+                  </Button>
+                )}
+                <Button variant={job?.status === "interrupted" ? "secondary" : "primary"} onClick={() => goto(6)}>
+                  进入人工复核
+                  <Icon name="arrowRight" size={16} />
+                </Button>
+              </>
             )}
           </div>
         </Card>

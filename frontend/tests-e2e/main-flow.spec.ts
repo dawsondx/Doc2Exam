@@ -89,14 +89,30 @@ test.describe("AI出题精灵 主流程(测试模式 Mock AI)", () => {
     await expect(page.getByText(/目标 6 题/)).toBeVisible();
     await expect(page.getByRole("button", { name: /待复核/ }).first()).toBeVisible();
     await page.getByRole("button", { name: "编辑" }).first().click();
-    await expect(page.getByLabel(/正确答案内容/)).not.toHaveValue("");
-    await page.getByRole("button", { name: "取消" }).click();
+    const choice = page.getByRole("radio", { name: "将选项 D 设为正确答案" });
+    await choice.check();
+    const option = page.getByLabel("选项 D", { exact: true });
+    const edited = "新" + (await option.inputValue()).slice(1);
+    await option.fill(edited);
+    await page.getByRole("button", { name: /保存.*重新校验/ }).click();
+    // 本地后端允许重新排列选项，以答案内容验证提交契约。
+    await expect(page.getByText("答案", { exact: true }).first().locator("..")).toContainText(". " + edited);
+    const filters = page.getByRole("group", { name: "题目状态筛选" });
+    await filters.getByRole("button", { name: /已通过/ }).click();
+    await expect(page.getByRole("button", { name: "批量通过待复核" })).toHaveCount(0);
+    const pending = filters.getByRole("button", { name: /待复核/ });
+    await pending.click();
     await page.getByRole("button", { name: "重新生成" }).first().click();
-    await expect(page.getByRole("heading", { name: "生成题目" })).toBeVisible();
-    await expect(page.getByText("生成进度")).toBeVisible();
-    await expect(page.getByRole("heading", { name: "人工复核" })).toBeVisible({ timeout: 120_000 });
-    page.once("dialog", (dialog) => void dialog.accept());
-    await page.getByRole("button", { name: "批量通过待复核" }).click();
+    await expect(page.getByRole("heading", { name: "人工复核" })).toBeVisible();
+    await expect(page.getByText(/已就地重新生成/)).toBeVisible({ timeout: 120_000 });
+    await expect(pending).toHaveAttribute("aria-pressed", "true");
+    const bulk = page.getByRole("button", { name: "批量通过待复核" });
+    await bulk.click();
+    await expect(page.getByRole("dialog")).toContainText("一次通过 6 道");
+    await page.getByRole("dialog").getByRole("button", { name: "取消" }).click();
+    await expect(page.getByRole("button", { name: "下一步:导出" })).toBeDisabled();
+    await bulk.click();
+    await page.getByRole("button", { name: "确认通过" }).click();
     await expect(page.getByText(/已通过复核 6/)).toBeVisible({ timeout: 30_000 });
     await page.getByRole("button", { name: "下一步:导出" }).click();
 
@@ -158,8 +174,9 @@ test.describe("AI出题精灵 主流程(测试模式 Mock AI)", () => {
     await page.getByRole("button", { name: "撤销数据发送授权" }).click();
     await expect(page.getByRole("button", { name: "查看并确认发送范围" })).toBeVisible();
 
-    page.once("dialog", (dialog) => void dialog.accept());
     await page.getByRole("button", { name: "删除配置" }).click();
+    await expect(page.getByRole("dialog")).toBeVisible();
+    await page.getByRole("button", { name: "确认删除" }).click();
     await expect(page.getByText(/还没有 AI 配置/)).toBeVisible();
   });
 });

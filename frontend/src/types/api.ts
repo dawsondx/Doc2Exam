@@ -39,6 +39,10 @@ export interface SourceBlockSummary {
 }
 
 export interface JobDto {
+  /** 公开版恢复抽取任务时还原当时所选文档与题型。 */
+  document_ids?: string[];
+  failed_count?: number;
+  question_config?: { single_choice: number; true_false: number; fill_blank: number };
   id: string;
   job_type: "parse" | "extraction" | "generation";
   status: "queued" | "running" | "completed" | "partial" | "failed" | "cancelled" | "interrupted";
@@ -157,6 +161,7 @@ export interface FrozenPointDto {
 
 export interface QuizRecordDto {
   id: string;
+  title?: string | null;
   status: "draft" | "ready" | "exported";
   question_config: Record<string, number>;
   ai_profile_name: string | null;
