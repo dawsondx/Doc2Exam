@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import * as api from "../api/endpoints";
 import seal from "../assets/brand-ti-seal.svg";
 import { Button } from "../components/ui/button";
+import { ConfirmDialog } from "../components/ui/dialog";
 import { Icon } from "../components/ui/icons";
 import { isPublicMockAi } from "../demo/mode";
 import { quizRecordDisplayTitle } from "../pages/ExportPage";
@@ -12,7 +13,7 @@ import type { DocumentDto, JobDto, QuizRecordDto } from "../types/api";
 import { PUBLIC_PROFILE_ID } from "./model";
 import { Prepare, Task } from "./Prepare";
 import { Publish } from "./Publish";
-import { describeRange, blank, navigate, problem, readDraft, readRoute } from "./workflow";
+import { describeRange, blank, draftLabel, navigate, problem, readDraft, readRoute, switchDraft, type Draft, type Selection } from "./workflow";
 import "./workbench.css";
 
 function Settings({ close }: { close: () => void }) {
@@ -30,6 +31,8 @@ export function Workbench() {
   const { quiz, refreshQuiz, setQuizRecordId, profiles, refreshProfiles, consentId, setConsentId } = useWorkflow();
   const [route, setRoute] = useState(readRoute);
   const [draft, setDraft] = useState(readDraft);
+  const [pending, setPending] = useState<ReturnType<typeof switchDraft>>();
+  const [storageError, setStorageError] = useState(false);
   const [documents, setDocuments] = useState<DocumentDto[]>([]);
   const [history, setHistory] = useState<QuizRecordDto[]>([]);
   const [jobs, setJobs] = useState<JobDto[]>([]);
@@ -48,12 +51,16 @@ export function Workbench() {
     setJobs(tasks.items);
   }, []);
   useEffect(() => {
-    try { sessionStorage.setItem("tiyin-draft", JSON.stringify(draft)); } catch { /* 内存草稿仍可用 */ }
+    try {
+      sessionStorage.setItem("tiyin-draft", JSON.stringify(draft));
+      setStorageError(false);
+    } catch { setStorageError(true); }
   }, [draft]);
   useEffect(() => {
     function change() {
       setRoute(readRoute());
       setLibrary(false);
+      setPending(undefined);
       setSettings(false);
       setLoaded(false);
       window.scrollTo(0, 0);
@@ -94,6 +101,17 @@ export function Workbench() {
     setLibrary(false);
     navigate(path);
   };
+  function prepare(next: Draft) {
+    setPending(undefined);
+    setDraft(next);
+    open("prepare");
+    window.scrollTo(0,0);
+  }
+  function openDraft(target: Selection) {
+    const change = switchDraft(draft, target, documents);
+    if (change.discarded) setPending(change);
+    else prepare(change.next);
+  }
   const recent = jobs.filter(j => ["queued","running","interrupted"].includes(j.status) ||
     (j.job_type === "extraction" && j.status === "completed" && !j.generation_id && j.question_config));
   const current = page === "review" ? 1 : page === "export" ? 2 : 0;
@@ -110,7 +128,7 @@ export function Workbench() {
         <Icon name="sliders" size={17} />AI 配置{authorized && <Icon name="circleCheck" size={15} />}</button>
     </header>
     <aside className={"shelf" + (library ? " opened" : "")} aria-label="资料与试卷">
-      <Button variant="secondary" onClick={() => { setDraft(blank); open("prepare"); window.scrollTo(0,0); }}>
+      <Button variant="secondary" onClick={() => openDraft(blank)}>
         <Icon name="plus" size={16} />新建试卷</Button>
       {recent.length > 0 && <><h3>进行中</h3>{recent.map(job =>
         <button className="shelf-item" key={job.id} onClick={() => open("task/" + job.id)}>
@@ -139,12 +157,13 @@ export function Workbench() {
         Dawson 聊 AI 提效 <Icon name="external" size={13} /></a>
     </aside>
     <main className={"desk-main " + page}>
+      {storageError && <p className="warning" role="alert">草稿仅在当前页面可用。刷新或关闭前，请先记下选材和题量。</p>}
       {error || page === "unknown" ? <div role="alert" className="paper">
         <p>{error || "无法识别此链接，请返回准备页。"}</p>
         <Button onClick={() => open("prepare")}>返回准备出卷</Button></div>
         : !loaded ? <p role="status">正在读取本机资料…</p>
         : page === "prepare" ? <Prepare {...{draft, setDraft, documents, refreshDocuments, configure, authorized}} />
-        : page === "task" ? <Task key={id} {...{id, documents, configure, authorized, draft, setDraft}} />
+        : page === "task" ? <Task key={id} {...{id, documents, configure, authorized, draft, openDraft}} />
         : paper && <div key={paper.id}>
           <div className="paper-title"><h1>{quizRecordDisplayTitle(paper)}</h1></div>
           {page === "review" ? <>
@@ -153,6 +172,12 @@ export function Workbench() {
           </> : <Publish quiz={paper} refreshList={refreshList} />}
         </div>}
     </main>
+    <ConfirmDialog open={!!pending} title="替换这份备用草稿？" tone="warning"
+      description={pending?.discarded && <div className="max-h-[45dvh] overflow-auto">
+        最多保留两份备用草稿。继续将丢弃以下草稿，原文档不受影响。
+        <p>{draftLabel(pending.discarded, documents)}</p>
+      </div>} confirmLabel="丢弃并继续" onCancel={() => setPending(undefined)}
+      onConfirm={() => { if (pending) prepare(pending.next); }} />
     {settings && <Settings close={() => setSettings(false)} />}
   </div>;
 }

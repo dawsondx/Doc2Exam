@@ -266,6 +266,52 @@ it("同一材料换范围不复用旧考点，出题与出处逐字相同", asyn
   expect(engine.estimate(next).estimated_input_tokens).toBeLessThan(engine.estimate(body).estimated_input_tokens);
 });
 
+it("只有无进度的旧版初始化快照可重算分组，继续前不改原记录，继续落盘前同步冻结实际组数", async () => {
+  const { state, body } = await automaticInput();
+  const caller = vi.fn((_task: AiTask) => new Promise<unknown>(() => {}));
+  engine.configureEngineRuntime({ aiCaller:caller });
+  const {job_id} = engine.createExtractionJob({...body, target_question_count:12,
+    question_config:{single_choice:6,true_false:3,fill_blank:3}, auto_generate:false});
+  let job = state.jobs[0];
+  job.status = "interrupted";
+  job.total = 4;
+  delete job.payload.ranges;
+  const ranges = {policy:{from:1,to:1}};
+  const pristine = structuredClone(state);
+  let doc = state.documents[0];
+  const conflicts = [
+    () => { job.current = 1; },
+    () => { job.status = "completed"; job.current = 4; },
+    () => { job.payload.ranges = ranges; },
+    () => { job.total = 3; },
+    () => { job.payload.target_question_count = 11; },
+    () => { job.payload.generation_id = "other"; },
+    () => { state.points.push({...state.points[0], extraction_job_id:job_id}); },
+    () => { state.documents.shift(); },
+    () => { doc.blocks.pop(); },
+    () => { doc.blocks[0].estimated_tokens = 0; },
+    () => { doc.blocks[0].ordinal = 0; },
+    () => { doc.blocks[0].text += " "; },
+    () => { doc.blocks[0].text += "补充内容"; },
+  ];
+  for (const conflict of conflicts) {
+    conflict();
+    expect(engine.getJob(job_id).scope_error).toContain("重新选材");
+    expect(() => engine.resumeJob(job_id)).toThrow(job.status === "completed" ? "当前任务状态不能继续" : "原抽取边界");
+    expect(caller).toHaveBeenCalledTimes(1);
+    Object.assign(state, structuredClone(pristine));
+    job = state.jobs[0];
+    doc = state.documents[0];
+  }
+  expect(engine.getJob(job_id)).toMatchObject({current:0, total:1, ranges});
+  expect(job.total).toBe(4);
+  expect(job.payload.ranges).toBeUndefined();
+  engine.resumeJob(job_id);
+  expect(job).toMatchObject({current:0,total:1,payload:{ranges}});
+  expect(caller).toHaveBeenCalledTimes(2);
+  expect(caller.mock.calls[1][0]).toEqual(caller.mock.calls[0][0]);
+});
+
 it("旧任务范围越界时停止恢复，不能把局部段落扩大到全文", async () => {
   const { state, body } = await automaticInput();
   const repeated = Array.from({ length:31 }, () => splitDocxItem("policy", "文".repeat(800), "docx_paragraph", "正文")[0]);

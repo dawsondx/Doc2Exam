@@ -11,11 +11,11 @@ import { DEFAULT_CONFIG, PUBLIC_LIMITS, totalQuestions, type QuestionConfig } fr
 import { planScope } from "./scope";
 import { MaterialScope } from "./MaterialScope";
 import { coverage, labels, types } from "./selection";
-import { describeRange, navigate, problem, type Draft } from "./workflow";
+import { blank, describeRange, draftLabel, navigate, problem, sameDraft, switchDraft, type Draft, type Selection } from "./workflow";
 
 interface Shared {
   documents: DocumentDto[];
-  setDraft: Dispatch<SetStateAction<Draft>>;
+  draft: Draft;
   authorized: boolean;
   configure: () => void;
 }
@@ -37,7 +37,7 @@ function Counts({ config, change }: { config: QuestionConfig; change: (value: Qu
 }
 
 export function Prepare({ draft, setDraft, documents, refreshDocuments, configure, authorized }:
-  Shared & { draft: Draft; refreshDocuments: () => Promise<void> }) {
+  Shared & { setDraft: Dispatch<SetStateAction<Draft>>; refreshDocuments: () => Promise<void> }) {
   const { consentId, profiles } = useWorkflow();
   const input = useRef<HTMLInputElement>(null);
   const [error, setError] = useState("");
@@ -97,10 +97,12 @@ export function Prepare({ draft, setDraft, documents, refreshDocuments, configur
   return <div className="prepare-body">
     <h1>准备出卷</h1>
     <div className="paper">
-      {draft.saved && <div className="line mb-4">
-        <small>正在调整原任务，之前的草稿已保留。</small>
-        <Button variant="secondary" onClick={() => setDraft(draft.saved!)}>回到之前的草稿</Button>
-      </div>}
+      {[draft.saved, draft.older].map((item, i) => item && <div className="line mb-4" key={i}>
+        <small className="min-w-40 flex-1">{draftLabel(item, documents)}</small>
+        <Button variant="secondary" disabled={busy} onClick={() => setDraft(switchDraft(draft, item, documents, true).next)}>
+          {i ? "切换到另一份草稿" : "回到之前的草稿"}
+        </Button>
+      </div>)}
       <div className="line"><h2 id="materials" tabIndex={-1}>出题材料</h2><small>已选 {selected.length} 份</small></div>
       <input ref={input} type="file" hidden multiple accept=".pdf,.docx" onChange={e => {
         upload(Array.from(e.target.files ?? [])); e.target.value = "";
@@ -167,7 +169,7 @@ export function Prepare({ draft, setDraft, documents, refreshDocuments, configur
   </div>;
 }
 
-export function Task({ id, documents, draft, setDraft, authorized, configure }: Shared & { id: string; draft: Draft }) {
+export function Task({ id, documents, draft, openDraft, authorized, configure }: Shared & { id: string; openDraft: (target: Selection) => void }) {
   const { consentId } = useWorkflow();
   const [job, setJob] = useState<JobDto>();
   const [points, setPoints] = useState<KnowledgePointDto[]>([]);
@@ -225,14 +227,8 @@ export function Task({ id, documents, draft, setDraft, authorized, configure }: 
     manual: job?.auto_generate === false,
     config: job?.status === "completed" ? config : job?.question_config ?? DEFAULT_CONFIG,
   };
-  const otherDraft = draft.ids.length > 0 && (draft.manual !== original.manual ||
-    types.some(t => draft.config[t] !== original.config[t]) || draft.ids.length !== original.ids.length ||
-    draft.ids.some((id, i) => id !== original.ids[i] || (draft.ranges?.[id]?.from ?? 1) !== original.ranges?.[id]?.from ||
-      (draft.ranges?.[id]?.to ?? documents.find(d => d.id === id)?.block_count) !== original.ranges?.[id]?.to));
-  const back = () => {
-    if (job) setDraft({ ...original, saved: draft.saved ?? (otherDraft ? draft : undefined) });
-    navigate("prepare");
-  };
+  const otherDraft = !sameDraft(draft, blank, documents) && !sameDraft(draft, original, documents);
+  const back = () => job ? openDraft(original) : navigate("prepare");
   const returnButtons = <>
     <Button variant="secondary" onClick={back}>{job?.scope_error ? "返回准备重新选材" : otherDraft ? "按原材料调整" : "返回准备"}</Button>
     {otherDraft && <Button variant="ghost" onClick={() => navigate("prepare")}>回到当前草稿</Button>}

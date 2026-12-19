@@ -45,6 +45,7 @@ import {
   buildSlots,
   dedupeCandidates,
   entailsSource,
+  estimateTokens,
   normalizeText,
   semanticNormalize,
   type CandidatePoint,
@@ -211,7 +212,9 @@ function jobDto(job: StoredJob): JobDto {
   if (["interrupted", "cancelled", "partial", "failed"].includes(job.status) ||
     (job.job_type === "extraction" && job.status === "completed" && !payload.generation_id)) {
     try {
-      Object.assign(result, job.job_type === "generation" ? generationSource(job).snapshot : extractionSource(job).snapshot);
+      const source = job.job_type === "generation" ? generationSource(job) : extractionSource(job);
+      Object.assign(result, source.snapshot);
+      if ("groupCount" in source) result.total = source.groupCount;
     } catch (error) {
       if (!(error instanceof EngineError)) throw error;
       result.scope_error = error.message;
@@ -754,14 +757,30 @@ function scopeChanged(): never {
   throw new EngineError(409, "SCOPE_CHANGED", "无法核实原抽取边界，可能只抽取了部分段落。请返回准备页重新选材。", "已有试卷和导出仍保留");
 }
 
+// 177e196 先持久化预估组数，实际分组可能在第一个响应前尚未写入。
+function isLegacyStart(job: StoredJob, docs: StoredDocument[]) {
+  const { ranges, target_question_count: target, question_config: config, document_ids } = job.payload;
+  return ranges === undefined && job.status === "interrupted" && job.current === 0 &&
+    job.finished_at === null && !job.error && !job.failed_count && !job.quiz_record_id &&
+    !job.payload.generation_id && !job.payload.quiz_record_id && !job.payload.point_ids && !job.payload.completed_slots &&
+    job.document_id === document_ids?.[0] && !!job.payload.profile_fingerprint &&
+    !!config && !!target && Number.isInteger(target) && target > 0 && target <= PUBLIC_LIMITS.maxQuestions &&
+    totalQuestions(config) === target && job.total === Math.ceil(target / 3) &&
+    !current().points.some(point => point.extraction_job_id === job.id) &&
+    docs.every(d => d.blocks.every((b, i) => Number.isInteger(b.ordinal) && b.ordinal > 0 &&
+      (i === 0 || b.ordinal > d.blocks[i-1].ordinal) && estimateTokens(b.text) === b.estimated_tokens &&
+      normalizeText(b.text) === b.normalized_text));
+}
+
 // 旧版按勾选顺序 slice 到 24,000 字符，考点的 source_text 却从整块回填。
 // 只有全部块完整且旧提示词没有裁掉边缘空白时，才可复用无 ranges 的抽取。
 function extractionSource(job: StoredJob) {
   const { document_ids: ids, ranges, auto_generate } = job.payload;
-  if (job.job_type !== "extraction" || !ids?.length || new Set(ids).size !== ids.length) scopeChanged();
+  if (job.job_type !== "extraction" || !Array.isArray(ids) || !ids.length || new Set(ids).size !== ids.length) scopeChanged();
   const docs = selectedDocuments(ids);
   if (docs.length !== ids.length || docs.some(d => d.dto.parse_status !== "ready" ||
-    d.dto.block_count !== d.blocks.length || d.blocks.some(b => b.document_id !== d.dto.id))) scopeChanged();
+    !Array.isArray(d.blocks) || d.dto.block_count !== d.blocks.length ||
+    d.blocks.some(b => !b?.id || b.document_id !== d.dto.id || typeof b.text !== "string" || !b.text))) scopeChanged();
   if (ranges !== undefined && (!ranges || Object.keys(ranges).length !== ids.length || ids.some(id => !ranges[id]))) scopeChanged();
   let plan;
   try {
@@ -770,12 +789,16 @@ function extractionSource(job: StoredJob) {
     if (error instanceof EngineError) scopeChanged();
     throw error;
   }
-  if (plan.full || job.total !== plan.chunks.length ||
+  const groupCount = plan.chunks.length;
+  if (plan.full || !Number.isInteger(job.current) || job.current < 0 || job.current > groupCount ||
     (job.status === "completed" && job.current !== job.total) ||
     (!ranges && plan.blocks.some(b => b.text.trim() !== b.text))) scopeChanged();
+  const blocks = new Map(plan.blocks.map(b => [b.id, b]));
+  if (blocks.size !== plan.blocks.length || (job.total !== groupCount && !isLegacyStart(job, docs))) scopeChanged();
   return {
+    groupCount,
     snapshot: { document_ids: ids, ranges: plan.ranges, auto_generate: !!auto_generate },
-    blocks: new Map(plan.blocks.map(b => [b.id, b])),
+    blocks,
   };
 }
 
@@ -1288,6 +1311,7 @@ export function resumeJob(id: string, consentId?: string) {
   checkJobAccess(job, consentId);
   const source = job.job_type === "extraction" ? extractionSource(job) : generationSource(job);
   Object.assign(job.payload, source.snapshot);
+  if ("groupCount" in source) job.total = source.groupCount;
   if (consentId) job.payload.consent_id = consentId;
   job.status = "queued";
   job.error = null;
