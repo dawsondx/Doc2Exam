@@ -324,11 +324,12 @@ function slotOrderKey(seed: number, slot: number, pointId: string): string {
   return `${seed}:${slot}:${pointId}`;
 }
 
-export function bipartiteMatch(
+export function maximumMatching(
   slots: number[],
   candidates: Record<number, string[]>,
   seed: number,
-): Record<number, string> | null {
+  rank = new Map<string, number>(),
+): Record<number, string> {
   const ordered = [...slots].sort((a, b) => {
     const delta = (candidates[a]?.length ?? 0) - (candidates[b]?.length ?? 0);
     return delta || a - b;
@@ -336,7 +337,7 @@ export function bipartiteMatch(
   const sortedCandidates: Record<number, string[]> = {};
   for (const slot of slots) {
     sortedCandidates[slot] = [...(candidates[slot] ?? [])].sort((a, b) =>
-      slotOrderKey(seed, slot, a).localeCompare(slotOrderKey(seed, slot, b)),
+      (rank.get(a) ?? 0) - (rank.get(b) ?? 0) || slotOrderKey(seed, slot, a).localeCompare(slotOrderKey(seed, slot, b)),
     );
   }
   const pointToSlot = new Map<string, number>();
@@ -355,7 +356,7 @@ export function bipartiteMatch(
   };
 
   for (const slot of ordered) {
-    if (!tryAssign(slot, new Set())) return null;
+    tryAssign(slot, new Set());
   }
 
   const result: Record<number, string> = {};

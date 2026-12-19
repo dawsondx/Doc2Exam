@@ -42,7 +42,6 @@ import { mediaTypeOf, parseDocumentFile } from "./parse";
 import { loadState, saveState } from "./store";
 import {
   assembleChunks,
-  bipartiteMatch,
   buildSlots,
   dedupeCandidates,
   distributeQuota,
@@ -52,6 +51,7 @@ import {
   type CandidatePoint,
   type SlotPlan,
 } from "./text";
+import { coverage, matchPoints, priority } from "./selection";
 import { issuesOf, validateQuestion } from "./validate";
 
 const QUESTION_TYPE_LABELS = {
@@ -205,7 +205,7 @@ function persist(immediate = false) {
 
 function jobDto(job: StoredJob): JobDto {
   const { payload, ...dto } = job;
-  return clone({ ...dto, document_ids: payload.document_ids, question_config: payload.question_config });
+  return clone({ ...dto, generation_id: payload.generation_id, document_ids: payload.document_ids, question_config: payload.question_config });
 }
 
 function findJob(id: string): StoredJob | undefined {
@@ -312,6 +312,8 @@ function refreshQuiz(quiz: QuizRecordDto) {
   const missing = questions.filter((q) => isSlotMissing(q)).length;
   const allValid =
     questions.length === target &&
+    Object.keys(QUESTION_TYPE_LABELS).every(type =>
+      questions.filter(q => q.question_type === type).length === Number(quiz.question_config[type] || 0)) &&
     questions.every((q) => Boolean(q.stem) && q.validation_state === "passed");
   quiz.progress = {
     target,
@@ -359,7 +361,7 @@ function createJob(input: {
   };
   current().jobs.unshift(job);
   current().jobs = current().jobs.filter((item, index) =>
-    index < 40 || ["queued", "running", "interrupted"].includes(item.status));
+    index < 40 || (item.job_type === "extraction" && !item.payload.generation_id && item.status === "completed") || ["queued", "running", "interrupted"].includes(item.status));
   persist();
   return job;
 }
@@ -470,6 +472,7 @@ function parseCandidates(
   if (!list.length) errors.push("返回的 points 为空或不是数组");
 
   for (const item of list) {
+    if (!item || typeof item !== "object") continue;
     const record = item as Record<string, unknown>;
     const blockId = asString(record.source_block_id);
     const content = asString(record.content);
@@ -521,7 +524,7 @@ async function extractChunk(job: StoredJob, blocks: SourceBlock[], quota: number
     let raw: unknown;
     try {
       beforeSend(job);
-      raw = await callAi({ kind: "extraction", blocks: payload, quota, repair_errors: repair }, () => beforeSend(job));
+      raw = await (runtimeHooks.aiCaller ?? callAi)({ kind: "extraction", blocks: payload, quota, repair_errors: repair }, () => beforeSend(job));
     } catch (error) {
       if (error instanceof EngineError && error.code === "AI_INVALID_RESPONSE" && attempt < 2) {
         repair = "上一次返回的内容无法解析。只返回 JSON 对象 {points:[...]}，不要输出解释或 Markdown。";
@@ -534,7 +537,7 @@ async function extractChunk(job: StoredJob, blocks: SourceBlock[], quota: number
     if (parsed.candidates.length) return parsed.candidates;
     repair = parsed.errors.slice(0, 8).join("\n") || "必须返回 JSON 对象 {points:[...]}";
   }
-  return [];
+  throw new EngineError(422, "EXTRACTION_EMPTY", "未能抽取有效考点，请补充材料或检查模型后重试。", "返回准备");
 }
 
 function toPointDto(
@@ -556,6 +559,7 @@ function toPointDto(
     selectable: true,
     requires_source_review: candidate.requires_source_review ?? false,
     source_text: block?.text,
+    locator_label: block?.locator_label,
     created_at: nowIso(),
   };
 }
@@ -670,9 +674,17 @@ async function runExtraction(job: StoredJob) {
 
   const slack = Math.max(3, Math.ceil(totalQ * 0.25));
   const selectCount = Math.min(candidates.length, totalQ + slack);
-  const points = candidates.map((candidate, index) =>
-    toPointDto(candidate, job.id, index < selectCount),
-  );
+  const points = candidates.map(candidate => toPointDto(candidate, job.id, false))
+    .sort((a,b) => priority(a) - priority(b));
+  const config = job.payload.question_config;
+  const match = config && coverage(config, points);
+  const chosen = match?.ids ?? new Set<string>();
+  for (const point of points) {
+    if (chosen.size >= selectCount) break;
+    chosen.add(point.id);
+  }
+  for (const point of points) point.selected = chosen.has(point.id);
+  if (job.payload.auto_generate) beforeSend(job);
   current().points = [
     ...current().points.filter((point) => point.extraction_job_id !== job.id),
     ...points,
@@ -683,6 +695,14 @@ async function runExtraction(job: StoredJob) {
   job.stage = "已完成";
   job.finished_at = nowIso();
   job.updated_at = nowIso();
+  // 同步创建下游任务并保存关联。路由、轮询及刷新只读，绝不重放生成。
+  if (job.payload.auto_generate && match?.gap === 0) {
+    createGenerationJob({
+      extraction_job_id: job.id, document_ids: job.payload.document_ids,
+      question_config: config, consent_id: job.payload.consent_id,
+      selected_point_ids: [...chosen],
+    });
+  }
   persist(true);
 }
 
@@ -786,7 +806,7 @@ async function generateSlot(input: {
     if (!point) continue;
     beforeSend(job);
     const block = findBlock(point.source_block_id);
-    const blockText = block?.text ?? point.content;
+    const blockText = block?.text ?? "";
     const task: AiTask = {
       kind: "question",
       question_type: plan.question_type,
@@ -889,6 +909,7 @@ async function generateSlot(input: {
     question.knowledge_point_id = point.id;
     question.source = {
       point_content: point.content,
+      document_name: block && documentName(block.document_id),
       locator_label: block?.locator_label ?? null,
       block_text: blockText,
       page_number: block?.page_number ?? null,
@@ -958,16 +979,8 @@ async function runGeneration(job: StoredJob) {
   if (!pool.length) {
     throw new EngineError(409, "NO_POINTS", "没有可用考点，请返回上一步重新选择。", "返回选择考点");
   }
-  const candidates: Record<number, string[]> = {};
-  for (const plan of targets) {
-    const eligible = pool
-      .filter((point) => point.eligible_types.includes(plan.question_type))
-      .map((point) => point.id);
-    candidates[plan.slot_number] = eligible;
-  }
-  const assignment =
-    bipartiteMatch(targets.map((plan) => plan.slot_number), candidates, quiz.seed);
-  if (!assignment) {
+  const assignment = matchPoints(targets, pool, quiz.seed);
+  if (Object.keys(assignment).length !== targets.length) {
     throw new EngineError(409, "INSUFFICIENT_POINT_MATCHING", "考点无法逐题匹配。", "增选适用考点或减少题数");
   }
   const reserved = new Set(Object.values(assignment));
@@ -1002,7 +1015,7 @@ async function runGeneration(job: StoredJob) {
           question,
           plan,
           pool,
-          candidates: candidates[plan.slot_number] ?? [],
+          candidates: pool.filter(p => p.eligible_types.includes(plan.question_type)).map(p => p.id),
           preferred: assignment[plan.slot_number],
           rateGate,
           shouldAbort: () => Boolean(fatalError),
@@ -1137,10 +1150,12 @@ export async function uploadDocuments(files: File[]) {
 export function documentDeletionImpact(id: string) {
   const document = current().documents.find((item) => item.dto.id === id);
   if (!document) throw new EngineError(404, "DOCUMENT_NOT_FOUND", "文档不存在。", "刷新页面重试");
+  const inUse = current().jobs.some(j => j.job_type === "extraction" && j.payload.document_ids?.includes(id)
+    && ["running", "queued", "interrupted"].includes(j.status));
   const blocking = current().quizzes.filter((quiz) => quiz.documents?.includes(document.dto.original_name));
   const pointCount = current().points.filter((point) => point.document_id === id).length;
   return {
-    can_delete: blocking.length === 0,
+    can_delete: !inUse && blocking.length === 0,
     blocking_quiz_record_ids: blocking.map((quiz) => quiz.id),
     counts: {
       source_blocks: document.blocks.length,
@@ -1149,7 +1164,7 @@ export function documentDeletionImpact(id: string) {
       unfrozen_knowledge_points: pointCount,
     },
     deletion_token: `doc-${id}`,
-    message: blocking.length
+    message: inUse ? "请先完成或取消引用该文档的抽取任务。" : blocking.length
       ? "该文档仍被历史试卷引用，需先删除对应试卷。"
       : "删除后，该文档的解析结果与未冻结考点将一并移除。",
   };
@@ -1161,6 +1176,7 @@ export function deleteDocument(id: string, token: string) {
   if (!impact.can_delete) throw new EngineError(409, "DOCUMENT_IN_USE", impact.message, "先删除引用试卷");
   const name = current().documents.find((item) => item.dto.id === id)?.dto.original_name;
   current().documents = current().documents.filter((item) => item.dto.id !== id);
+  current().jobs = current().jobs.filter(j => j.job_type !== "extraction" || !j.payload.document_ids?.includes(id));
   const frozen = new Set(current().quizzes.flatMap((quiz) => quiz.frozen_points?.map((point) => point.id) ?? []));
   current().points = current().points.filter(
     (point) => point.document_id !== id || frozen.has(point.id),
@@ -1313,7 +1329,21 @@ export function createExtractionJob(body: Record<string, unknown>) {
   const documentIds = Array.isArray(body.document_ids) ? body.document_ids.map(String) : [];
   if (!documentIds.length) throw new EngineError(400, "NO_DOCUMENTS", "请先选择文档。", "返回上传");
   if (!body.consent_id) throw new EngineError(403, "CONSENT_REQUIRED", "请先确认数据发送范围。", "返回 AI 配置");
+  if (consentStatus(PUBLIC_PROFILE_ID).consent?.id !== body.consent_id) {
+    throw new EngineError(403, "CONSENT_REQUIRED", "数据发送授权已失效。", "请重新确认");
+  }
+  const selected = selectedDocuments(documentIds);
+  if (selected.length !== documentIds.length || selected.some(doc => doc.dto.parse_status !== "ready")) {
+    throw new EngineError(409, "DOCUMENT_NOT_READY", "部分文档尚未就绪。", "请重新选择文档");
+  }
   const target = Math.max(1, Math.min(60, Number(body.target_question_count) || 12));
+  const active = current().jobs.find(j => j.job_type === "extraction" &&
+    ["queued", "running", "interrupted"].includes(j.status) &&
+    JSON.stringify(j.payload.document_ids) === JSON.stringify(documentIds) &&
+    j.payload.profile_fingerprint === byokFingerprint() &&
+    j.payload.target_question_count === target && !!j.payload.auto_generate === !!body.auto_generate &&
+    JSON.stringify(j.payload.question_config) === JSON.stringify(body.question_config));
+  if (active) return { job_id: active.id };
   const job = createJob({
     type: "extraction",
     stage: "准备抽取",
@@ -1322,6 +1352,7 @@ export function createExtractionJob(body: Record<string, unknown>) {
       document_ids: documentIds,
       consent_id: String(body.consent_id),
       target_question_count: target,
+      auto_generate: body.auto_generate === true,
       question_config: body.question_config ? clampConfig(body.question_config) : undefined,
     },
   });
@@ -1338,7 +1369,7 @@ export function patchPoint(id: string, body: Record<string, unknown>) {
   const point = findPoint(id);
   if (!point) throw new EngineError(404, "POINT_NOT_FOUND", "考点不存在。", "刷新页面重试");
   point.selected = Boolean(body.selected);
-  persist();
+  persist(true);
   return clone(point);
 }
 
@@ -1351,7 +1382,7 @@ export function bulkSelectPoints(ids: string[], selected: boolean) {
       updated += 1;
     }
   }
-  persist();
+  persist(true);
   return { updated };
 }
 
@@ -1360,7 +1391,18 @@ export function bulkSelectPoints(ids: string[], selected: boolean) {
 // ---------------------------------------------------------------------------
 
 export function createGenerationJob(body: Record<string, unknown>) {
+  const extraction = body.extraction_job_id ? findJob(String(body.extraction_job_id)) : undefined;
+  if (extraction?.payload.generation_id) {
+    const existing = findJob(extraction.payload.generation_id);
+    if (existing?.quiz_record_id && findQuiz(existing.quiz_record_id)) {
+      return { job_id: existing.id, quiz_record_id: existing.quiz_record_id };
+    }
+    throw new EngineError(409, "QUIZ_NOT_FOUND", "该任务的试卷已移除。", "请新建试卷");
+  }
   if (!body.consent_id) throw new EngineError(403, "CONSENT_REQUIRED", "请先确认数据发送范围。", "返回 AI 配置");
+  if (consentStatus(PUBLIC_PROFILE_ID).consent?.id !== body.consent_id) {
+    throw new EngineError(403, "CONSENT_REQUIRED", "数据发送授权已失效。", "请重新确认");
+  }
   const config = clampConfig(body.question_config);
   const total = totalQuestions(config);
   if (total < 1) throw new EngineError(400, "CONFIG_EMPTY", "题目数量不能为 0。", "返回配置题目");
@@ -1372,6 +1414,20 @@ export function createGenerationJob(body: Record<string, unknown>) {
     throw new EngineError(409, "NOT_ENOUGH_POINTS", `已选 ${points.length} 个考点，至少需要 ${total} 个。`, "返回选择考点");
   }
   const documentIds = Array.isArray(body.document_ids) ? body.document_ids.map(String) : [];
+  if (body.extraction_job_id && extraction?.job_type !== "extraction") {
+    throw new EngineError(404, "JOB_NOT_FOUND", "找不到抽取任务。", "请重新选择文档");
+  }
+  if (extraction) {
+    checkJobAccess(extraction, String(body.consent_id));
+    if (extraction.status !== "completed" || points.some(p => p.extraction_job_id !== extraction.id || !p.selectable)
+      || JSON.stringify(documentIds) !== JSON.stringify(extraction.payload.document_ids)
+      || selectedDocuments(documentIds).length !== documentIds.length) {
+      throw new EngineError(409, "INVALID_EXTRACTION", "文档或考点已变化。", "请重新抽取");
+    }
+  }
+  if (coverage(config, points).gap) {
+    throw new EngineError(409, "INSUFFICIENT_POINT_MATCHING", "所选考点无法覆盖全部题型。", "增选考点或减少题数");
+  }
   const quiz: QuizRecordDto = {
     id: newId("quiz"),
     status: "draft",
@@ -1403,18 +1459,21 @@ export function createGenerationJob(body: Record<string, unknown>) {
     payload: {
       document_ids: documentIds,
       quiz_record_id: quiz.id,
-      point_ids: pointIds,
+      point_ids: points.map(p => p.id),
       question_config: config,
       consent_id: String(body.consent_id),
       mode: "full",
     },
   });
+  if (extraction) extraction.payload.generation_id = job.id;
   void runJob(job.id);
   return { job_id: job.id, quiz_record_id: quiz.id };
 }
 
 export function listQuizRecords() {
-  const items = [...current().quizzes].sort((a, b) =>
+  const items = current().quizzes
+    .map(({ questions: _questions, frozen_points: _points, ...summary }) => summary)
+    .sort((a, b) =>
     String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")),
   );
   return { items: clone(items), total: items.length, page: 1, page_size: 50 };
@@ -1423,7 +1482,12 @@ export function listQuizRecords() {
 export function getQuizRecord(id: string): QuizRecordDto {
   const quiz = findQuiz(id);
   if (!quiz) throw new EngineError(404, "QUIZ_NOT_FOUND", "试卷不存在。", "返回历史列表");
-  return clone(quiz);
+  const detail = clone(quiz);
+  for (const question of detail.questions ?? []) {
+    const point = question.knowledge_point_id && findPoint(question.knowledge_point_id);
+    if (point && question.source) question.source.document_name = documentName(point.document_id);
+  }
+  return detail;
 }
 
 export function fillMissing(quizId: string, consentId: string) {
@@ -1561,6 +1625,7 @@ export function patchQuestion(id: string, body: Record<string, unknown>) {
     question.knowledge_point_id = requestedPointId;
     question.source = {
       point_content: point.content,
+      document_name: documentName(block.document_id),
       locator_label: block.locator_label,
       block_text: block.text,
       page_number: block.page_number,
@@ -1755,6 +1820,7 @@ export async function createExports(quizId: string, options?: { title?: string }
   }
   for (const file of current().exports[quizId] ?? []) file.is_current = false;
   current().exports[quizId] = [...records, ...(current().exports[quizId] ?? [])];
+  if (customTitle) quiz.title = customTitle;
   quiz.status = "exported";
   quiz.updated_at = nowIso();
   persist(true);

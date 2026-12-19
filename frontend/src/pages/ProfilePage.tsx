@@ -90,8 +90,8 @@ function shortTime(iso: string): string {
   return `${date.getMonth() + 1}/${date.getDate()} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function PublicProfilePage() {
-  const { documents, selectedDocumentIds, refreshProfiles, consentId, setConsentId, goto } = useWorkflow();
+export function PublicProfilePage({ close }: { close?: () => void }) {
+  const { refreshProfiles, consentId, setConsentId } = useWorkflow();
   const { push } = useToast();
   const [status, setStatus] = useState<ByokStatus>(() => getByokStatus());
   const [form, setForm] = useState<ByokForm>(() => formFrom(getByokSettings()));
@@ -182,6 +182,7 @@ function PublicProfilePage() {
     try {
       const consent = await api.createConsent(PUBLIC_PROFILE_ID);
       setConsentId(consent.id);
+      close?.();
       push({ tone: "success", message: "已确认数据发送范围，可以开始出题" });
     } catch (failure) {
       push({ tone: "danger", message: errorText(failure) });
@@ -207,10 +208,6 @@ function PublicProfilePage() {
   const preset = PROVIDER_PRESETS.find((item) => item.id === form.preset) ?? PROVIDER_PRESETS[0];
   const showForm = !status.mock && (!status.ready || editing);
   const ready = status.ready;
-  const hasReadySelectedDoc = documents.some(
-    (doc) => doc.parse_status === "ready" && selectedDocumentIds.includes(doc.id),
-  );
-  const canContinue = ready && Boolean(consentId) && !editing;
   const testLabel = status.probe_error
     ? "上次测试失败"
     : status.probe_at
@@ -219,19 +216,7 @@ function PublicProfilePage() {
 
   return (
     <section className="space-y-8" aria-labelledby="profile-title">
-      <PageHeader
-        step={2}
-        kicker="AI 服务 · 自带 Key"
-        title="连接你自己的 AI 服务"
-        description="本站不代管密钥，也不代理 AI 请求。选择一个服务商、填入你的 API Key，浏览器会直接调用该服务商；费用由你的账户按实际 token 结算。"
-        aside={
-          <Badge tone="accent" className="gap-1.5">
-            <Icon name="shield" size={12} />
-            Key 不出浏览器
-          </Badge>
-        }
-      />
-
+      <p className="text-sm">浏览器用你的 Key 直连服务商，按服务商价格结算。测试连接仅发送测试内容。</p>
       {status.mock && (
         <Notice tone="info" title="本地模拟 AI 模式">
           当前构建使用本地模拟结果，不会访问网络，也不需要填写 Key。该模式仅用于界面与流程验证。
@@ -417,7 +402,7 @@ function PublicProfilePage() {
         </Card>
       )}
 
-      {ready && !consentId && (
+      {ready && !editing && !consentId && (
         <Card className="reveal relative overflow-hidden border-[var(--color-rule-strong)]">
           <div className="relative flex items-start gap-4">
             <span className="flex size-11 shrink-0 items-center justify-center border border-[var(--color-rule-strong)] bg-[var(--color-paper-hi)] text-[var(--color-accent)]">
@@ -430,19 +415,19 @@ function PublicProfilePage() {
               </h3>
               <p className="mt-2 max-w-[62ch] text-[length:var(--text-sm)] leading-6 text-[var(--color-neutral)]">
                 开始前请确认：当前任务所需的文本块、考点描述与题型约束，会由你的浏览器直接发送给{" "}
-                {status.provider_label}（{status.model}）用于生成内容。API Key 与文档不会经过本站服务器；原始文件、题目与导出文件只保存在你的浏览器中。请勿上传含个人敏感信息或涉密内容的文档。
+                {status.mock ? "本地模拟服务（无网络请求）" : `${status.provider_label}（${status.base_url}，${status.model}）`}用于生成内容。API Key 与文档不会经过本站服务器；原始文件、题目与导出文件只保存在你的浏览器中。请勿上传含个人敏感信息或涉密内容的文档。
               </p>
               <div className="mt-4 grid gap-px border border-[var(--color-rule)] bg-[var(--color-rule)] sm:grid-cols-2">
                 <div className="bg-[var(--color-paper-2)] px-3.5 py-3">
                   <p className="text-[9px] tracking-[0.16em] text-[var(--color-success)]">会发送</p>
                   <p className="mt-1 text-[length:var(--text-xs)] leading-5 text-[var(--color-neutral)]">
-                    文本块、考点描述、题型与数量约束
+                    文本块、考点、题型约束及校验反馈
                   </p>
                 </div>
                 <div className="bg-[var(--color-paper-2)] px-3.5 py-3">
                   <p className="text-[9px] tracking-[0.16em] text-[var(--color-muted)]">不会发送</p>
                   <p className="mt-1 text-[length:var(--text-xs)] leading-5 text-[var(--color-neutral)]">
-                    API Key、原始文件、完整试卷与导出文件
+                    原始文件、完整试卷与导出文件
                   </p>
                 </div>
               </div>
@@ -466,48 +451,7 @@ function PublicProfilePage() {
         </div>
       )}
 
-      <div className="grid gap-px border border-[var(--color-rule)] bg-[var(--color-rule)] sm:grid-cols-3">
-        {[
-          { icon: "lock" as const, title: "Key 只在浏览器", text: "默认仅当前标签页；勾选记住后写入 localStorage。可随时在本页清除，本站服务器无法读取。" },
-          { icon: "activity" as const, title: "直连服务商", text: "AI 请求由浏览器直接发往你选择的服务商，本站不代理、不记录请求内容。" },
-          { icon: "database" as const, title: "费用自理", text: "按服务商价格从你的账户扣费。本站不收取费用，也无法查看你的账单。" },
-        ].map((item) => (
-          <div key={item.title} className="bg-[var(--color-paper-2)]/60 p-4">
-            <span className="flex size-8 items-center justify-center border border-[var(--color-rule)] bg-[var(--color-paper-hi)] text-[var(--color-accent)]">
-              <Icon name={item.icon} size={15} />
-            </span>
-            <p className="mt-2.5 font-[family-name:var(--font-display)] text-[14px] font-semibold text-[var(--color-ink)]">{item.title}</p>
-            <p className="mt-1 text-[11px] leading-5 text-[var(--color-muted)]">{item.text}</p>
-          </div>
-        ))}
-      </div>
-
-      <div className="flex flex-col gap-3 border-t border-[var(--color-rule-strong)] pt-5 sm:flex-row sm:items-center sm:justify-between">
-        <Button variant="secondary" onClick={() => goto(0)}>上一步</Button>
-        <div className="flex flex-wrap items-center gap-3">
-          {!canContinue && (
-            <span className="text-[length:var(--text-xs)] text-[var(--color-muted)]">
-              {editing && ready ? "保存配置后可继续" : !ready ? "先连接 AI 服务" : "确认发送范围后可继续"}
-            </span>
-          )}
-          {canContinue && !hasReadySelectedDoc && (
-            <span className="text-[length:var(--text-xs)] text-[var(--color-muted)]">
-              AI 已就绪，请先上传并勾选文档
-            </span>
-          )}
-          {canContinue && !hasReadySelectedDoc ? (
-            <Button onClick={() => goto(0)}>
-              去上传文档
-              <Icon name="arrowRight" size={16} />
-            </Button>
-          ) : (
-            <Button disabled={!canContinue} onClick={() => goto(2)}>
-              下一步:配置题目
-              <Icon name="arrowRight" size={16} />
-            </Button>
-          )}
-        </div>
-      </div>
+      {consentId && !editing && <Button onClick={close}>返回工作台</Button>}
     </section>
   );
 }

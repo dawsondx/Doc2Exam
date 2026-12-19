@@ -171,7 +171,8 @@ export function buildExportPreview(
       if (answer) {
         lines.push({ role: "answer_meta", text: `答案：${answerLine(question)}` });
         lines.push({ role: "answer_meta", text: `解析：${question.explanation ?? ""}` });
-        lines.push({ role: "answer_meta", text: `出处：${question.source?.locator_label ?? ""}` });
+        const locator = [question.source?.document_name, question.source?.locator_label].filter(Boolean).join(" · ");
+        lines.push({ role: "answer_meta", text: `出处：${locator}` });
         lines.push({ role: "answer_meta", text: `原文：${question.source?.block_text ?? ""}` });
       }
     }
@@ -232,7 +233,7 @@ export async function buildExportBlob(
       default: {
         document: {
           run: {
-            font: { ascii: "Times New Roman", eastAsia: "宋体" },
+            font: { ascii: "Times New Roman", eastAsia: "微软雅黑" },
             size: 21,
           },
         },

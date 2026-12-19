@@ -1,3 +1,5 @@
+import { splitDocxItem } from "../src/public/text";
+import { coverage } from "../src/public/selection";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as engine from "../src/public/engine";
 import { clearState } from "../src/public/store";
@@ -140,4 +142,83 @@ it("标题和正文可以含答案侧词语，答案专属段落或标记不能�
   expect(() => verifyStudentExport(record, student)).not.toThrow();
   expect(() => verifyStudentExport(record, buildExportPreview(record, "answer"))).toThrow();
   expect(() => verifyStudentExport(record, { ...student, fullText: student.fullText + "SENTINEL-PRIVATE" })).toThrow();
+});
+
+async function automaticInput() {
+  const state = await engine.ensureState();
+  const blocks = splitDocxItem("policy", "工作人员必须按规定及时向部门报告。", "docx_paragraph", "段落 1");
+  state.documents.push({ blocks, dto: { id:"policy", original_name:"制度.docx", media_type:"docx",
+    size_bytes:100, page_count:null, block_count:1, parse_status:"ready", parse_error:null, created_at:null } });
+  const body = {
+    document_ids:["policy"], consent_id:engine.createConsent(PUBLIC_PROFILE_ID).id,
+    question_config:{single_choice:0,true_false:1,fill_blank:0}, target_question_count:1, auto_generate:true,
+  };
+  const extracted = { points:[{ source_block_id:blocks[0].id, content:blocks[0].text,
+    eligible_types:["true_false"], bloom_level:"remember", category:"职责" }] };
+  return { body, extracted, state };
+}
+
+it("优选一对一覆盖，报告共享考点造成的实际缺口", async () => {
+  const { points } = await engine.ensureState();
+  const config = {single_choice:1, true_false:1, fill_blank:1};
+  const pool = [points[0], ...points.slice(1,3).map(p => ({...p, eligible_types:["fill_blank"]}))];
+  expect(coverage(config,pool).gap).toBe(1);
+  const exact = { ...points[3], requires_source_review:false, eligible_types:["true_false"] };
+  const matched = coverage(config,[...pool,exact]);
+  expect(matched.gap).toBe(0);
+  expect(matched.ids.has(exact.id)).toBe(true);
+  const heading = { ...exact, id:"0-heading", content:"第二章 组织机构与职责" };
+  expect(coverage({...config,single_choice:0,fill_blank:0},[heading,exact]).ids).toEqual(new Set([exact.id]));
+  expect(coverage({...config,single_choice:0,fill_blank:0},[points[0], exact]).ids).toEqual(new Set([exact.id]));
+});
+
+it("重复触发与轮询不会多建卷或多调用，真实原文随题返回", async () => {
+  const { body, extracted, state } = await automaticInput();
+  const caller = vi.fn(async (task:AiTask) => task.kind === "extraction" ? extracted : response(task));
+  engine.configureEngineRuntime({aiCaller:caller});
+  const { job_id } = engine.createExtractionJob(body);
+  expect(engine.createExtractionJob(body).job_id).toBe(job_id);
+  await vi.waitFor(() => expect(state.quizzes[0]?.progress?.unreviewed).toBe(1));
+  const generated = engine.getJob(job_id).generation_id;
+  expect(engine.createGenerationJob({...body, extraction_job_id:job_id}).job_id).toBe(generated);
+  expect(caller).toHaveBeenCalledTimes(2);
+  expect(state.quizzes).toHaveLength(1);
+  expect(state.quizzes[0].questions![0].source).toMatchObject({document_name:"制度.docx",
+    locator_label:"段落 1",block_text:state.documents[0].blocks[0].text});
+});
+
+it("取消抽取后即使返回有效考点也不生成", async () => {
+  const { body, extracted, state } = await automaticInput();
+  let complete!: () => void;
+  engine.configureEngineRuntime({aiCaller:() => new Promise(resolve => {complete = () => resolve(extracted);})});
+  const {job_id} = engine.createExtractionJob(body);
+  engine.cancelJob(job_id);
+  complete();
+  await new Promise(resolve => setTimeout(resolve,0));
+  expect(engine.getJob(job_id).status).toBe("cancelled");
+  expect(state.quizzes).toHaveLength(0);
+});
+
+it("抽取期间撤销授权会阻止自动生成，重新授权后只生成未完成部分", async () => {
+  const { body, extracted, state } = await automaticInput();
+  const caller = vi.fn(async (task:AiTask) => task.kind === "extraction" ? extracted : response(task));
+  engine.configureEngineRuntime({aiCaller:caller});
+  const {job_id} = engine.createExtractionJob(body);
+  engine.revokeConsent(body.consent_id);
+  await vi.waitFor(() => expect(engine.getJob(job_id).status).toBe("interrupted"));
+  expect(state.quizzes).toHaveLength(0);
+  expect(() => engine.resumeJob(job_id)).toThrow();
+  engine.resumeJob(job_id,engine.createConsent(PUBLIC_PROFILE_ID).id);
+  await vi.waitFor(() => expect(state.quizzes[0]?.progress?.unreviewed).toBe(1));
+  expect(caller).toHaveBeenCalledTimes(2);
+});
+
+it("无有效抽取结果时有界失败，不能自动生成或把程序摘录当作成功", async () => {
+  const { body, state } = await automaticInput();
+  const caller = vi.fn(async () => ({points:[null]}));
+  engine.configureEngineRuntime({aiCaller:caller});
+  const {job_id} = engine.createExtractionJob(body);
+  await vi.waitFor(() => expect(engine.getJob(job_id).status).toBe("failed"));
+  expect(caller).toHaveBeenCalledTimes(3);
+  expect(state.quizzes).toHaveLength(0);
 });

@@ -1,0 +1,155 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import * as api from "../api/endpoints";
+import seal from "../assets/brand-ti-seal.svg";
+import { Button } from "../components/ui/button";
+import { Icon } from "../components/ui/icons";
+import { isPublicMockAi } from "../demo/mode";
+import { quizRecordDisplayTitle } from "../pages/ExportPage";
+import { PublicProfilePage } from "../pages/ProfilePage";
+import { ReviewPage } from "../pages/ReviewPage";
+import { useWorkflow } from "../store";
+import type { DocumentDto, JobDto, QuizRecordDto } from "../types/api";
+import { PUBLIC_PROFILE_ID } from "./model";
+import { Prepare, Task } from "./Prepare";
+import { Publish } from "./Publish";
+import { blank, navigate, problem, readDraft, readRoute } from "./workflow";
+import "./workbench.css";
+
+function Settings({ close }: { close: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => { dialog.current?.showModal(); }, []);
+  return <dialog className="ai-sheet" ref={dialog} onCancel={close} aria-label="AI 配置">
+    <div className="line sheet-head"><h2>AI 配置</h2>
+      <Button variant="ghost" aria-label="关闭配置" onClick={close}><Icon name="x" /></Button>
+    </div>
+    <PublicProfilePage close={close} />
+  </dialog>;
+}
+
+export function Workbench() {
+  const { quiz, refreshQuiz, setQuizRecordId, profiles, refreshProfiles, consentId, setConsentId } = useWorkflow();
+  const [route, setRoute] = useState(readRoute);
+  const [draft, setDraft] = useState(readDraft);
+  const [documents, setDocuments] = useState<DocumentDto[]>([]);
+  const [history, setHistory] = useState<QuizRecordDto[]>([]);
+  const [jobs, setJobs] = useState<JobDto[]>([]);
+  const [settings, setSettings] = useState(false);
+  const [library, setLibrary] = useState(false);
+  const [error, setError] = useState("");
+  const [loaded, setLoaded] = useState(false);
+  const { page, id } = route;
+  const paper = (page === "review" || page === "export") && quiz?.id === id ? quiz : null;
+  const configure = () => setSettings(true);
+  const authorized = !!consentId && !!profiles[0]?.compatible && !profiles[0]?.probe_error;
+  const refreshDocuments = useCallback(async () => setDocuments((await api.listDocuments()).items), []);
+  const refreshList = useCallback(async () => {
+    const [records, tasks] = await Promise.all([api.listQuizRecords(), api.listJobs()]);
+    setHistory(records.items);
+    setJobs(tasks.items);
+  }, []);
+  useEffect(() => {
+    try { sessionStorage.setItem("tiyin-draft", JSON.stringify(draft)); } catch { /* 内存草稿仍可用 */ }
+  }, [draft]);
+  useEffect(() => {
+    function change() {
+      setRoute(readRoute());
+      setLibrary(false);
+      setSettings(false);
+      setLoaded(false);
+      window.scrollTo(0, 0);
+    }
+    window.addEventListener("hashchange", change);
+    return () => window.removeEventListener("hashchange", change);
+  }, []);
+  useEffect(() => {
+    let alive = true;
+    setError("");
+    async function load() {
+      await Promise.all([refreshDocuments(), refreshProfiles(), refreshList()]);
+      const status = await api.consentStatus(PUBLIC_PROFILE_ID);
+      if (!alive) return;
+      setConsentId(status.consent?.id ?? null);
+      if (page === "review" || page === "export") {
+        const active = (await api.listJobs()).items.find(j => j.quiz_record_id === id &&
+          ["running", "queued", "interrupted"].includes(j.status));
+        if (!alive) return;
+        if (active) return navigate("task/" + active.id, true);
+        setQuizRecordId(id);
+        await refreshQuiz(id);
+      }
+      if (alive) setLoaded(true);
+    }
+    void load().catch(e => { if (alive) setError(problem(e)); });
+    return () => { alive = false; };
+  }, [page, id, refreshDocuments, refreshList, refreshProfiles, refreshQuiz, setConsentId, setQuizRecordId]);
+
+  // 离开任务页后，完成的任务仍应进入历史，不在后台触发导航。
+  useEffect(() => {
+    if (page === "task" || !jobs.some(j => ["queued", "running"].includes(j.status))) return;
+    const timer = window.setTimeout(() => void refreshList().catch(e => setError(problem(e))), 1200);
+    return () => window.clearTimeout(timer);
+  }, [jobs, page, refreshList]);
+
+  const open = (path: string) => {
+    setLibrary(false);
+    navigate(path);
+  };
+  const recent = jobs.filter(j => ["queued","running","interrupted"].includes(j.status) ||
+    (j.job_type === "extraction" && j.status === "completed" && !j.generation_id && j.question_config));
+  const current = page === "review" ? 1 : page === "export" ? 2 : 0;
+  const links = ["prepare", "review/" + id, "export/" + id];
+  return <div className="atelier">
+    <header className="desk-header">
+      <div className="brand"><img src={seal} alt="" width="36" height="36" />题印</div>
+      <button className="mobile-tools" onClick={() => setLibrary(!library)} aria-expanded={library}>文档与历史</button>
+      <nav aria-label="出卷流程">{["准备出卷","审校","导出"].map((title,i) =>
+        <button key={title} aria-current={i === current ? "step" : undefined} disabled={i > 0 && !paper}
+          onClick={() => open(links[i])}><span>0{i+1}</span>{title}</button>)}</nav>
+      {isPublicMockAi && <small className="test-tag">测试模式</small>}
+      <button className="ai-link" onClick={configure} aria-label="AI 配置">
+        <Icon name="sliders" size={17} />AI 配置{authorized && <Icon name="circleCheck" size={15} />}</button>
+    </header>
+    <aside className={"shelf" + (library ? " opened" : "")} aria-label="资料与试卷">
+      <Button variant="secondary" onClick={() => { setDraft(blank); open("prepare"); window.scrollTo(0,0); }}>
+        <Icon name="plus" size={16} />新建试卷</Button>
+      {recent.length > 0 && <><h3>进行中</h3>{recent.map(job =>
+        <button className="shelf-item" key={job.id} onClick={() => open("task/" + job.id)}>
+          {job.status === "completed" ? "选择考点" : job.status === "interrupted" ? "任务中断" : job.stage}
+          <small>{documents.find(d => d.id === job.document_id)?.original_name ||
+            history.find(q => q.id === job.quiz_record_id)?.documents?.[0]}</small>
+        </button>)}</>}
+      <h3>文档 <span>{documents.length}</span></h3>
+      {documents.map(doc => <button className="shelf-item" key={doc.id} onClick={() => {
+        setDraft(d => ({ ...d, ids: doc.parse_status === "ready" ? [doc.id] : [] }));
+        open("prepare");
+      }}><span><Icon name="file" size={15} />{doc.original_name}</span></button>)}
+      <h3>历史试卷 <span>{history.length}</span></h3>
+      <ul aria-label="历史试卷列表">{history.map(record => record.id === paper?.id ? paper : record).map(q => <li key={q.id}>
+        <button className="shelf-item" aria-current={q.id === paper?.id ? "page" : undefined}
+          onClick={() => open("review/" + q.id)}>
+          {quizRecordDisplayTitle(q)}
+          <small>{q.created_at && new Date(q.created_at).toLocaleString("zh-CN", {month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"})} · {q.progress?.target} 题 · {
+            q.status === "exported" ? "已导出" : q.status === "ready" ? "可导出" : "草稿"}</small>
+        </button>
+      </li>)}</ul>
+      <a className="author" href="https://view.dawsondx.top/" target="_blank" rel="noopener noreferrer">
+        Dawson 聊 AI 提效 <Icon name="external" size={13} /></a>
+    </aside>
+    <main className={"desk-main " + page}>
+      {error || page === "unknown" ? <div role="alert" className="paper">
+        <p>{error || "无法识别此链接，请返回准备页。"}</p>
+        <Button onClick={() => open("prepare")}>返回准备出卷</Button></div>
+        : !loaded ? <p role="status">正在读取本机资料…</p>
+        : page === "prepare" ? <Prepare {...{draft, setDraft, documents, refreshDocuments, configure, authorized}} />
+        : page === "task" ? <Task key={id} {...{id, documents, configure, authorized, setDraft}} />
+        : paper && <div key={paper.id}>
+          <div className="paper-title"><h1>{quizRecordDisplayTitle(paper)}</h1></div>
+          {page === "review" ? <>
+            {!authorized && <button className="warning" onClick={configure}>补题和重新生成前，请先完成 AI 配置与授权 →</button>}
+            <ReviewPage publicView onFill={job => open("task/" + job)} />
+          </> : <Publish quiz={paper} refreshList={refreshList} />}
+        </div>}
+    </main>
+    {settings && <Settings close={() => setSettings(false)} />}
+  </div>;
+}

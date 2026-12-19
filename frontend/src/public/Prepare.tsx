@@ -1,0 +1,264 @@
+import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import * as api from "../api/endpoints";
+import { Button } from "../components/ui/button";
+import { ConfirmDialog, formatImpactCounts } from "../components/ui/dialog";
+import { Icon } from "../components/ui/icons";
+import { Progress } from "../components/ui/primitives";
+import { isPublicMockAi } from "../demo/mode";
+import { useWorkflow } from "../store";
+import type { DocumentDto, EstimateDto, JobDto, KnowledgePointDto } from "../types/api";
+import { DEFAULT_CONFIG, PUBLIC_LIMITS, totalQuestions, type QuestionConfig } from "./model";
+import { coverage, labels, types } from "./selection";
+import { navigate, problem, type Draft } from "./workflow";
+
+interface Shared {
+  documents: DocumentDto[];
+  setDraft: Dispatch<SetStateAction<Draft>>;
+  authorized: boolean;
+  configure: () => void;
+}
+
+function valid(config: QuestionConfig) {
+  return types.every(t => Number.isInteger(config[t]) && config[t] >= 0 && config[t] <= PUBLIC_LIMITS.maxPerType)
+    && totalQuestions(config) > 0 && totalQuestions(config) <= PUBLIC_LIMITS.maxQuestions;
+}
+
+function Counts({ config, change }: { config: QuestionConfig; change: (value: QuestionConfig) => void }) {
+  return <>
+    <div className="line"><h2>题型与数量</h2><strong>共 {totalQuestions(config)} 题</strong></div>
+    <div className="counts">{types.map(t =>
+      <label key={t}>{labels[t]}<input type="number" min="0" max={PUBLIC_LIMITS.maxPerType}
+        aria-label={labels[t] + "数量"} value={config[t] || ""}
+        placeholder="0" onChange={e => change({ ...config, [t]: Number(e.target.value) })} /></label>)}</div>
+    {!valid(config) && <p className="warning" role="alert">每类请输入 0–15 的整数，合计 1–30 题。</p>}
+  </>;
+}
+
+export function Prepare({ draft, setDraft, documents, refreshDocuments, configure, authorized }:
+  Shared & { draft: Draft; refreshDocuments: () => Promise<void> }) {
+  const { consentId, profiles } = useWorkflow();
+  const input = useRef<HTMLInputElement>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [estimate, setEstimate] = useState<EstimateDto>();
+  const [remove, setRemove] = useState<{ doc: DocumentDto; impact: Awaited<ReturnType<typeof api.documentDeletionImpact>> }>();
+  const { config, ids, manual } = draft;
+  const selected = ids.filter(id => documents.some(d => d.id === id && d.parse_status === "ready"));
+  const parsing = documents.some(d => ["pending","running"].includes(d.parse_status));
+  useEffect(() => {
+    if (!parsing) return;
+    const timer = window.setInterval(() => void refreshDocuments().catch(e => setError(problem(e))), 400);
+    return () => clearInterval(timer);
+  }, [parsing, refreshDocuments]);
+  useEffect(() => {
+    let alive = true;
+    void api.estimate({ document_ids: ids, question_config: config }).then(result => {
+      if (alive) setEstimate(result);
+    }).catch(() => setEstimate(undefined));
+    return () => { alive = false; };
+  }, [ids, config, documents]);
+
+  async function run(fn: () => Promise<void>) {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try { await fn(); } catch (e) { setError(problem(e)); } finally { setBusy(false); }
+  }
+  function upload(files: File[]) {
+    if (!files.length) return;
+    void run(async () => {
+      const result = await api.uploadDocuments(files);
+      setDraft(d => ({ ...d, ids: [...d.ids, ...result.items.map(i => i.document.id)] }));
+      await refreshDocuments();
+    });
+  }
+  function start() {
+    if (!authorized) return configure();
+    void run(async () => {
+      const result = await api.createExtractionJob({
+        document_ids: selected, question_config: config, consent_id: consentId,
+        target_question_count: totalQuestions(config), auto_generate: !manual,
+      });
+      navigate("task/" + result.job_id);
+    });
+  }
+  return <div className="prepare-body">
+    <h1>准备出卷</h1>
+    <div className="paper">
+      <div className="line"><h2>出题材料</h2><small>已选 {selected.length} 份</small></div>
+      <input ref={input} type="file" hidden multiple accept=".pdf,.docx" onChange={e => {
+        upload(Array.from(e.target.files ?? [])); e.target.value = "";
+      }} />
+      <button className="drop" disabled={busy} onClick={() => input.current?.click()}
+        onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); upload(Array.from(e.dataTransfer.files)); }}>
+        <Icon name="upload" size={23} /><b>选择文档或拖到这里</b>
+        <small>文字版 PDF / DOCX · 每次最多 3 份 · 单份 15 MB</small>
+      </button>
+      {documents.map(doc => <div key={doc.id} className="doc-row">
+        <div className="line">
+          <label><input type="checkbox" aria-label={doc.original_name + " 用于出题"}
+            checked={selected.includes(doc.id)} disabled={doc.parse_status !== "ready" || busy}
+            onChange={e => setDraft({ ...draft, ids: e.target.checked ? [...ids, doc.id] : ids.filter(x => x !== doc.id) })} />
+            {doc.original_name}</label>
+          <Button variant="ghost" aria-label={"删除文档 " + doc.original_name} disabled={busy || parsing}
+            onClick={() => void run(async () => setRemove({ doc, impact: await api.documentDeletionImpact(doc.id) }))}>
+            <Icon name="trash" size={15} /></Button>
+        </div>
+        {doc.parse_status === "ready" ? <details>
+          <summary>{doc.page_count ? doc.page_count + " 页 · " : ""}{doc.block_count} 个文本块 · 预览原文</summary>
+          <p>{doc.preview}</p></details> : <small role="status">{doc.parse_error || "正在解析…"}</small>}
+      </div>)}
+      <div className="rule" />
+      <Counts config={config} change={value => setDraft({ ...draft, config: value })} />
+      <label className="manual"><input type="checkbox" checked={manual}
+        onChange={e => setDraft({ ...draft, manual: e.target.checked })} />先审考点
+        <small>{manual ? "勾选考点后再生成" : "默认自动优选考点，生成后逐题审校"}</small></label>
+      {error && <p role="alert" className="warning">{error}</p>}
+      <div className="launch">
+        <div>{!selected.length ? <p>请至少勾选 1 份文档</p> :
+          <p>{estimate && valid(config) && `预计输入 ${estimate.estimated_input_tokens} / 输出 ${estimate.estimated_output_tokens} tokens`}</p>}
+          <small>{authorized ? (isPublicMockAi ? "本地模拟 · 不产生费用" : profiles[0]?.model + " · 已授权") : "先配置 AI 并确认发送范围，已填内容会保留。"}</small>
+        </div>
+        <Button loading={busy} disabled={authorized && (!selected.length || parsing || !valid(config))} onClick={start}>
+          {!authorized ? "配置 AI 服务" : manual ? "抽取考点" : "一键出卷"}<Icon name="arrowRight" size={16} />
+        </Button>
+      </div>
+    </div>
+    <p className="footnote">在此浏览器解析和保存，最多抽取前 24,000 字符。{isPublicMockAi ? "测试模式仅使用本地模拟数据。" : "任务文本直发所选服务商，费用由你的账户结算。"}</p>
+    <ConfirmDialog open={!!remove} title={remove?.impact.can_delete ? "删除文档" : "文档仍有引用"}
+      description={remove && <p>{remove.doc.original_name} · {remove.impact.message} {formatImpactCounts(remove.impact.counts)}</p>}
+      showConfirm={remove?.impact.can_delete} confirmLabel="确认删除" loading={busy}
+      onCancel={() => setRemove(undefined)} onConfirm={() => run(async () => {
+        if (!remove?.impact.deletion_token) return;
+        setRemove(undefined);
+        await api.deleteDocument(remove.doc.id, remove.impact.deletion_token);
+        setDraft(d => ({ ...d, ids: d.ids.filter(i => i !== remove.doc.id) }));
+        await refreshDocuments();
+      })} />
+  </div>;
+}
+
+export function Task({ id, documents, setDraft, authorized, configure }: Shared & { id: string }) {
+  const { consentId } = useWorkflow();
+  const [job, setJob] = useState<JobDto>();
+  const [points, setPoints] = useState<KnowledgePointDto[]>([]);
+  const [config, setConfig] = useState(DEFAULT_CONFIG);
+  const [filter, setFilter] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [epoch, setEpoch] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    let timer: number;
+    async function poll() {
+      try {
+        const current = await api.getJob(id);
+        if (!alive) return;
+        if (current.generation_id) return navigate("task/" + current.generation_id, true);
+        if (current.status === "completed" && current.quiz_record_id) return navigate("review/" + current.quiz_record_id, true);
+        if (current.status === "completed") {
+          const result = await api.listPoints(id);
+          if (!alive) return;
+          setPoints(result.items);
+          setConfig(current.question_config ?? DEFAULT_CONFIG);
+          try {
+            const edited = JSON.parse(sessionStorage.getItem("point-counts:" + id) ?? "null");
+            if (edited && valid(edited)) setConfig(edited);
+          } catch { /* 按原任务快照恢复 */ }
+        }
+        setJob(current);
+        if (["queued","running"].includes(current.status)) timer = window.setTimeout(poll, 350);
+      } catch (e) { if (alive) setError(problem(e)); }
+    }
+    void poll();
+    return () => { alive = false; window.clearTimeout(timer); };
+  }, [id, epoch]);
+  async function run(fn: () => Promise<void>) {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try { await fn(); } catch (e) { setError(problem(e)); } finally { setBusy(false); }
+  }
+  function select(ids: string[], value: boolean) {
+    void run(async () => {
+      await api.bulkSelectPoints(ids, value);
+      setPoints((await api.listPoints(id)).items);
+    });
+  }
+  const active = job && ["running","queued"].includes(job.status);
+  const selected = points.filter(p => p.selected);
+  const { gap, missing } = coverage(valid(config) ? config : DEFAULT_CONFIG, selected);
+  const visible = points.filter(p => !filter || p.document_id === filter || p.category === filter);
+  const name = (id: string) => documents.find(d => d.id === id)?.original_name;
+  const back = () => {
+    if (job?.job_type === "extraction") setDraft(d => ({ ...d, ids: job.document_ids ?? d.ids,
+      config: job.status === "completed" ? config : job.question_config ?? d.config }));
+    navigate("prepare");
+  };
+  return <div className="prepare-body">
+    <h1>{job?.status === "completed" ? "选择考点" : job?.quiz_record_id ? "生成题目" : "抽取考点"}</h1>
+    <div className="paper">
+      {error && <p className="warning" role="alert">{error}</p>}
+      {job?.status !== "completed" ? <>
+        {job && <div role="status">
+          <h2>{job.status === "interrupted" ? "任务已中断" : job.stage}</h2>
+          <p>{job.error?.message}</p>
+          <small>{job.document_ids?.map(name).join("、")}</small>
+          {job.status === "interrupted" && <p>继续后仅处理未完成部分。请使用原服务和模型。</p>}
+          <p className="my-3">已处理 {job.current} / {job.total}{job.failed_count ? " · 失败 " + job.failed_count : ""}</p>
+          <Progress value={100 * job.current / Math.max(1, job.total)} label="任务进度" />
+        </div>}
+        <div className="line mt-5">
+          {(!active || error) && <Button variant="secondary" onClick={back}>返回准备</Button>}
+          {(active || job?.status === "interrupted") &&
+            <Button variant="secondary" disabled={busy} onClick={() => void run(async () => {
+              await api.cancelJob(id); setEpoch(n => n+1);
+            })}>取消任务</Button>}
+          {job?.status === "interrupted" ? <Button loading={busy} onClick={() => {
+            if (!authorized) return configure();
+            void run(async () => { await api.resumeJob(id, consentId ?? undefined); setEpoch(n => n+1); });
+          }}>{authorized ? "继续任务" : "配置 AI 服务"}</Button> :
+            !active && job?.quiz_record_id && <Button onClick={() => navigate("review/" + job.quiz_record_id)}>查看试卷并补题</Button>}
+        </div>
+      </> : <>
+        <Counts config={config} change={value => {
+          setConfig(value);
+          try { sessionStorage.setItem("point-counts:" + id, JSON.stringify(value)); } catch { /* 内存草稿仍可用 */ }
+        }} />
+        <div className="line">
+          <strong>已选 {selected.length} / {points.length} 个考点</strong>
+          <select aria-label="筛选考点" value={filter} onChange={e => setFilter(e.target.value)}>
+            <option value="">全部文档与分类</option>
+            {job.document_ids?.map(i => <option key={i} value={i}>{name(i)}</option>)}
+            {[...new Set(points.map(p => p.category))].map(c => <option key={c}>{c}</option>)}
+          </select>
+        </div>
+        {valid(config) && gap > 0 && <div className="warning" role="alert">
+          按当前题型还差 {gap} 个考点（{types.filter(t => missing[t]).map(t => labels[t] + " " + missing[t]).join("、")}）。
+          请增选考点、直接减少题数，无需重新抽取。也可返回准备页补充材料。
+        </div>}
+        <small>{types.map(t => labels[t] + "可用 " + selected.filter(p => p.eligible_types.includes(t)).length).join(" · ")}</small>
+        <div className="line my-3">
+          <Button variant="secondary" disabled={busy} onClick={() => select(visible.map(p => p.id),true)}>全选当前筛选</Button>
+          <Button variant="ghost" disabled={busy} onClick={() => select(visible.map(p => p.id),false)}>清空当前筛选</Button>
+        </div>
+        {visible.map(p => <div className="point" key={p.id}>
+          <label><input type="checkbox" checked={p.selected} disabled={busy} onChange={e => select([p.id],e.target.checked)} />{p.content}</label>
+          <small>{p.category} · {({remember:"记忆",understand:"理解",apply:"应用",analyze:"分析"} as Record<string,string>)[p.bloom_level]} · {types.filter(t => p.eligible_types.includes(t)).map(t => labels[t]).join(" / ")}</small>
+          <details><summary>{name(p.document_id)} · {p.locator_label} · 对照原文</summary>{p.source_text}</details>
+        </div>)}
+        <div className="launch">
+          <Button variant="secondary" onClick={back}>返回准备</Button>
+          <Button loading={busy} disabled={!!gap || !valid(config)} onClick={() => {
+            if (!authorized) return configure();
+            void run(async () => {
+              const result = await api.createGenerationJob({ extraction_job_id: id, document_ids: job.document_ids,
+                selected_point_ids: selected.map(p => p.id), consent_id: consentId, question_config: config });
+              navigate("task/" + result.job_id, true);
+            });
+          }}>{authorized ? "生成 " + totalQuestions(config) + " 题" : "配置 AI 服务"}</Button>
+        </div>
+      </>}
+    </div>
+  </div>;
+}

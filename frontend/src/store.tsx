@@ -130,7 +130,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
     const data = await api.getQuizRecord(id);
     setQuiz(data);
     const questions: QuestionDto[] = data.questions ?? [];
-    if (questions.length) {
+    if (!isPublicMode && questions.length) {
       setQuestionConfig({
         single_choice: data.question_config.single_choice ?? 0,
         true_false: data.question_config.true_false ?? 0,
@@ -151,6 +151,7 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
 
   // 页面恢复(规格 4.2):刷新/重开后从后端重新发现任务、授权与最近工作位置
   useEffect(() => {
+    if (isPublicMode) return; // 公开版按 URL 恢复，不能从最近历史推测当前卷。
     let alive = true;
     (async () => {
       try {

@@ -1,4 +1,5 @@
 import { isPublicMockAi } from "../demo/mode";
+import { pendingWrites } from "./store";
 import * as engine from "./engine";
 import { EngineError } from "./model";
 
@@ -201,7 +202,10 @@ export function installPublicApi() {
     const url = new URL(rawUrl, window.location.origin);
     if (url.pathname.startsWith("/api/")) {
       try {
-        return await handle(url, (init.method ?? "GET").toUpperCase(), init);
+        const method = (init.method ?? "GET").toUpperCase();
+        const response = await handle(url, method, init);
+        if (method !== "GET") await pendingWrites();
+        return response;
       } catch (error) {
         return failure(error);
       }

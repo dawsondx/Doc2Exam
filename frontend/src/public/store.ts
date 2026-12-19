@@ -93,6 +93,11 @@ export async function saveState(state: PublicState): Promise<void> {
   return writeChain;
 }
 
+/** 用户动作完成前等待对应的快照落盘，避免紧接着刷新丢失授权或任务。 */
+export function pendingWrites() {
+  return writeChain;
+}
+
 export async function clearState(): Promise<void> {
   memoryState = emptyState();
   pendingSnapshot = null;

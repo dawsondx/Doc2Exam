@@ -69,6 +69,8 @@ export interface QuestionConfig {
 }
 
 export interface JobPayload {
+  auto_generate?: boolean;
+  generation_id?: string;
   document_ids?: string[];
   quiz_record_id?: string;
   point_ids?: string[];

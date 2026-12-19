@@ -41,6 +41,7 @@ export interface SourceBlockSummary {
 export interface JobDto {
   /** 公开版恢复抽取任务时还原当时所选文档与题型。 */
   document_ids?: string[];
+  generation_id?: string;
   failed_count?: number;
   question_config?: { single_choice: number; true_false: number; fill_blank: number };
   id: string;
@@ -117,6 +118,7 @@ export interface KnowledgePointDto {
   selected: boolean;
   selectable: boolean;
   requires_source_review: boolean;
+  locator_label?: string;
   source_text?: string;
   created_at: string | null;
 }
@@ -143,6 +145,7 @@ export interface QuestionDto {
   review_state: "unreviewed" | "approved" | "rejected";
   attempt_count: number;
   source?: {
+    document_name?: string;
     point_content: string | null;
     locator_label: string | null;
     block_text: string | null;

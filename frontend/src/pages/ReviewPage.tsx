@@ -68,7 +68,9 @@ function QuestionCard({
   frozenPoints,
   activeId,
   regenerate,
+  publicView,
 }: {
+  publicView: boolean;
   question: QuestionDto;
   frozenPoints: FrozenPointDto[];
   activeId: string | null;
@@ -76,11 +78,19 @@ function QuestionCard({
 }) {
   const { quizRecordId, consentId, refreshQuiz } = useWorkflow();
   const { push } = useToast();
+  const [deleting, setDeleting] = useState(false);
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
   const regenerating = activeId === question.id;
   const [expandedSource, setExpandedSource] = useState(false);
   const [form, setForm] = useState(() => buildEditForm(question));
+
+  useEffect(() => {
+    if (!publicView || !editing) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [publicView, editing]);
 
   const orderedPoints = useMemo(() => {
     const score = (point: FrozenPointDto) => {
@@ -119,6 +129,11 @@ function QuestionCard({
 
   return (
     <Card className="relative overflow-hidden p-0">
+      <ConfirmDialog open={deleting} title="删除本题？" description="将清空题目，补齐后才能导出。" confirmLabel="确认删除"
+        onCancel={() => setDeleting(false)} onConfirm={() => {
+          setDeleting(false);
+          void run(() => api.deleteQuestion(question.id), "已清空槽位");
+        }} />
       <div className="p-4 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -233,7 +248,7 @@ function QuestionCard({
         )}
 
         {question.source && (
-          <div className="mt-3">
+          <div className={publicView ? "mobile-source" : "mt-3"}>
             <button
               type="button"
               onClick={() => setExpandedSource(!expandedSource)}
@@ -241,7 +256,9 @@ function QuestionCard({
               className="inline-flex min-h-8 items-center gap-1.5 text-[length:var(--text-xs)] text-[var(--color-accent)] underline-offset-4 hover:underline"
             >
               <Icon name="book" size={13} />
-              出处:{question.source.locator_label ?? "(未知)"} · {expandedSource ? "收起原文" : "展开原文"}
+              {publicView ? <><span className="min-w-0">{question.source.document_name}<br />{question.source.locator_label}</span>
+                <span className="ml-auto shrink-0">{expandedSource ? "收起原文" : "展开原文"}</span></> :
+                <>出处:{question.source.locator_label ?? "(未知)"} · {expandedSource ? "收起原文" : "展开原文"}</>}
               <Icon
                 name="chevronDown"
                 size={13}
@@ -250,7 +267,7 @@ function QuestionCard({
             </button>
             {expandedSource && (
               <blockquote className="mt-2 max-h-48 overflow-y-auto border-l-2 border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] p-3.5 text-[length:var(--text-xs)] leading-6 text-[var(--color-neutral)]">
-                {question.source.block_text ?? "(原文缺失)"}
+                {publicView ? <SourceText question={question} /> : question.source.block_text ?? "(原文缺失)"}
               </blockquote>
             )}
           </div>
@@ -468,7 +485,7 @@ function QuestionCard({
               variant="ghost"
               loading={busy}
               disabled={regenerating || !question.stem}
-              onClick={() => void run(() => api.deleteQuestion(question.id), "已清空槽位")}
+              onClick={() => publicView ? setDeleting(true) : void run(() => api.deleteQuestion(question.id), "已清空槽位")}
             >
               <Icon name="trash" size={14} />
               删除
@@ -480,7 +497,43 @@ function QuestionCard({
   );
 }
 
-export function ReviewPage() {
+function SourceText({ question }: { question: QuestionDto }) {
+  const text = question.source?.block_text;
+  if (!text) return <>暂无关联原文，请先补全题目。</>;
+  // 仅为定位折叠空白，实际展示始终按原文索引切片。
+  const indices: number[] = [];
+  for (let i = 0; i < text.length; i++) if (/\S/.test(text[i])) indices.push(i);
+  const compact = indices.map(i => text[i]).join("");
+  for (const value of [question.source?.point_content, question.question_type === "fill_blank" && question.answer]) {
+    const needle = value && value.replace(/\s/g,"");
+    if (!needle) continue;
+    const index = compact.indexOf(needle);
+    if (index < 0) continue;
+    const start = indices[index];
+    const end = indices[index + needle.length - 1] + 1;
+    return <>{text.slice(0,start)}<mark>{text.slice(start,end)}</mark>{text.slice(end)}</>;
+  }
+  return <>{text}</>;
+}
+
+function SourcePanel({ question }: { question: QuestionDto }) {
+  const source = question.source;
+  useEffect(() => {
+    const panel = document.querySelector<HTMLElement>(".source-scroll");
+    if (panel) panel.scrollTop = Math.max(0, (panel.querySelector("mark")?.offsetTop ?? 0) - 64);
+  }, [question.id, source?.block_text, source?.point_content, question.answer]);
+  return <aside className="source-panel" aria-label="原文对照">
+    <div className="line"><h2>原文对照</h2><strong>第 {question.slot_number} 题</strong></div>
+    <p>{source?.document_name}</p>
+    <small>{source?.locator_label}</small>
+    <blockquote className="source-scroll" tabIndex={0}>
+      <SourceText question={question} />
+    </blockquote>
+    <small>按 J / K 切换下一题或上一题</small>
+  </aside>;
+}
+
+export function ReviewPage({ publicView = false, onFill }: { publicView?: boolean; onFill?: (id: string) => void }) {
   const { quiz, quizRecordId, refreshQuiz, refreshJobs, consentId, goto, setGenerationJobId } = useWorkflow();
   const { push } = useToast();
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -560,6 +613,34 @@ export function ReviewPage() {
   });
 
   const passed = visibleQuestions.filter(pending);
+  const [focused, setFocused] = useState("");
+  const current = visibleQuestions.find(q => q.id === focused) ?? visibleQuestions[0];
+  useEffect(() => {
+    if (!publicView) return;
+    function cards() { return Array.from(document.querySelectorAll<HTMLElement>("[data-question]")); }
+    function followScroll() {
+      const line = (document.querySelector(".review-tools")?.getBoundingClientRect().bottom ?? 120) + 90;
+      const card = cards().find(el => el.getBoundingClientRect().bottom > line);
+      if (card?.dataset.question) setFocused(card.dataset.question);
+    }
+    function key(event: KeyboardEvent) {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+        !["j","k"].includes(event.key) || document.querySelector("dialog[open], [role=dialog]") ||
+        (event.target instanceof HTMLElement && event.target.closest("input,textarea,select,[contenteditable]"))) return;
+      const list = cards();
+      const next = list[list.findIndex(el => el.dataset.question === current?.id) + (event.key === "j" ? 1 : -1)];
+      if (next) {
+        next.focus({ preventScroll: true });
+        next.scrollIntoView({ block: "start" });
+      }
+    }
+    window.addEventListener("scroll", followScroll, { passive: true });
+    window.addEventListener("keydown", key);
+    return () => {
+      window.removeEventListener("scroll", followScroll);
+      window.removeEventListener("keydown", key);
+    };
+  }, [current?.id, publicView]);
 
   async function bulkApprove() {
     if (!quizRecordId || !passed.length) return;
@@ -588,6 +669,12 @@ export function ReviewPage() {
 
   return (
     <section className="space-y-6" aria-labelledby="review-title">
+      {publicView ? <div className="line review-summary">
+        <h2 id="review-title">人工复核</h2>
+        <span>已通过 {progress?.approved} / {progress?.target} · 待复核 {progress?.unreviewed} · 缺失 {progress?.missing}</span>
+        {regenJob && <Button variant="secondary" onClick={() => void api.cancelJob(regenJob.id)}>取消重生成</Button>}
+        <Button disabled={!progress?.export_ready || Boolean(activeId)} onClick={() => { location.hash = "/export/" + quizRecordId; }}>下一步:导出</Button>
+      </div> : <>
       <PageHeader
         step={7}
         kicker="人工复核"
@@ -630,7 +717,8 @@ export function ReviewPage() {
         </Card>
       )}
 
-      {quiz?.frozen_points && (
+      </>}
+      {!publicView && quiz?.frozen_points && (
         <details
           className="group reveal rounded-[var(--radius-md)] border border-[var(--color-rule)] bg-[var(--color-paper-2)]"
           style={{ ["--i" as string]: 2 }}
@@ -676,6 +764,7 @@ export function ReviewPage() {
                 void api
                   .fillMissing(quizRecordId, consentId ?? "")
                   .then((result) => {
+                    if (onFill) return onFill(result.job_id);
                     setGenerationJobId(result.job_id);
                     goto(5);
                   })
@@ -695,7 +784,7 @@ export function ReviewPage() {
         </Notice>
       )}
 
-      <div className="sticky top-[118px] z-20 border-y border-[var(--color-rule-strong)] bg-[color:var(--color-paper)]/95 p-2.5 backdrop-blur-md lg:top-[84px]">
+      <div className="review-tools sticky top-[118px] z-20 border-y border-[var(--color-rule-strong)] bg-[color:var(--color-paper)]/95 p-2.5 backdrop-blur-md lg:top-[84px]">
         <div className="flex flex-wrap items-center gap-2">
           <Segmented
             label="题目状态筛选"
@@ -718,13 +807,19 @@ export function ReviewPage() {
         </div>
       </div>
 
+      <div className={publicView ? "review-spread" : "contents"}>
       <ul className="space-y-4" aria-label="题目列表">
         {visibleQuestions.map((question, index) => (
-          <li key={question.id} className="reveal" style={{ ["--i" as string]: Math.min(index, 8) }}>
-            <QuestionCard activeId={activeId} regenerate={regenerate} question={question} frozenPoints={quiz?.frozen_points ?? []} />
+          <li key={question.id} data-question={publicView ? question.id : undefined}
+            tabIndex={publicView ? -1 : undefined} aria-current={publicView && current?.id === question.id ? "true" : undefined}
+            onFocus={() => setFocused(question.id)} onClick={() => setFocused(question.id)}
+            className={publicView ? "question" : "reveal"} style={{ ["--i" as string]: Math.min(index, 8) }}>
+            <QuestionCard publicView={publicView} activeId={activeId} regenerate={regenerate} question={question} frozenPoints={quiz?.frozen_points ?? []} />
           </li>
         ))}
       </ul>
+      {publicView && current && <SourcePanel question={current} />}
+      </div>
 
       <ConfirmDialog
         open={confirmBulkOpen}
@@ -761,13 +856,13 @@ export function ReviewPage() {
         />
       )}
 
-      <div className="sticky bottom-0 z-20 flex flex-row items-stretch gap-2 border-t border-[var(--color-rule-strong)] bg-[var(--color-paper)] py-2.5 shadow-[0_-16px_28px_-28px_rgb(27_23_17_/_0.4)] sm:items-center sm:justify-between sm:gap-3 sm:py-3">
+      {!publicView && <div className="sticky bottom-0 z-20 flex flex-row items-stretch gap-2 border-t border-[var(--color-rule-strong)] bg-[var(--color-paper)] py-2.5 shadow-[0_-16px_28px_-28px_rgb(27_23_17_/_0.4)] sm:items-center sm:justify-between sm:gap-3 sm:py-3">
         <Button variant="secondary" className="flex-1 sm:flex-none" onClick={() => goto(5)}>上一步</Button>
         <Button className="flex-1 sm:flex-none" disabled={!progress?.export_ready || Boolean(activeId)} onClick={() => goto(7)}>
           下一步:导出
           <Icon name="arrowRight" size={16} />
         </Button>
-      </div>
+      </div>}
     </section>
   );
 }

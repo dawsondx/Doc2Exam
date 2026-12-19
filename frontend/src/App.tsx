@@ -1,3 +1,4 @@
+import { Workbench } from "./public/Workbench";
 import { useEffect, useState, type ReactNode } from "react";
 import { AppShell } from "./components/AppShell";
 import { resumeJob } from "./api/endpoints";
@@ -86,20 +87,6 @@ function DemoNotice() {
   );
 }
 
-function PublicNotice() {
-  const [dismissed, setDismissed] = useState(false);
-  if (!isPublicMode || dismissed) return null;
-  return (
-    <SlimNotice
-      title="公共体验 · 自带 Key，浏览器直连"
-      onDismiss={() => setDismissed(true)}
-      dismissLabel="关闭公共体验说明"
-    >
-      请在「AI 配置」填入你自己的 API Key；Key 与文档只保存在当前浏览器，任务文本块会直接发送给你选择的服务商，费用由你的账户结算。
-    </SlimNotice>
-  );
-}
-
 function InterruptedBanner() {
   const { activeJobs, refreshJobs, setExtractionJobId, setGenerationJobId, goto,
     step, extractionJobId, generationJobId, consentId } = useWorkflow();
@@ -181,12 +168,11 @@ export default function App() {
   return (
     <ToastProvider>
       <WorkflowProvider>
-        <AppShell mockMode={mockMode}>
+        {isPublicMode ? <Workbench /> : <AppShell mockMode={mockMode}>
           <DemoNotice />
-          <PublicNotice />
           <InterruptedBanner />
           <WorkflowStage />
-        </AppShell>
+        </AppShell>}
       </WorkflowProvider>
     </ToastProvider>
   );
