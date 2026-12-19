@@ -97,6 +97,10 @@ export function Prepare({ draft, setDraft, documents, refreshDocuments, configur
   return <div className="prepare-body">
     <h1>准备出卷</h1>
     <div className="paper">
+      {draft.saved && <div className="line mb-4">
+        <small>正在调整原任务，之前的草稿已保留。</small>
+        <Button variant="secondary" onClick={() => setDraft(draft.saved!)}>回到之前的草稿</Button>
+      </div>}
       <div className="line"><h2 id="materials" tabIndex={-1}>出题材料</h2><small>已选 {selected.length} 份</small></div>
       <input ref={input} type="file" hidden multiple accept=".pdf,.docx" onChange={e => {
         upload(Array.from(e.target.files ?? [])); e.target.value = "";
@@ -139,7 +143,9 @@ export function Prepare({ draft, setDraft, documents, refreshDocuments, configur
         <div aria-live="polite">{!selected.length ? <p>请至少勾选 1 份文档</p> :
           plan.blocked ? <p className="scope-alert">有材料未纳入，请调整范围或取消勾选。</p> :
           <><p className={limited ? "scope-alert" : ""}>{limited ? "仅用部分内容" : "本次抽取"} · {selected.length} 份 · {plan.total.toLocaleString("zh-CN")} 字符</p>
-          <small>{estimate && valid(config) && `预计输入 ${estimate.estimated_input_tokens} / 输出 ${estimate.estimated_output_tokens} tokens`}</small><br /></>}
+          {estimate && valid(config) && <small>预计输入 {estimate.estimated_input_tokens} tokens（抽取 {estimate.extraction_input_tokens}，生成约 {estimate.generation_input_tokens}）<br />
+            生成输入按每题 {PUBLIC_LIMITS.estimatedGenerationInputPerQuestion} tokens 粗估，随原文而变。<br />
+            输出约 {estimate.estimated_output_tokens} tokens。均不含重试与修复。<br /></small>}</>}
           <small>{authorized ? (isPublicMockAi ? "本地模拟 · 不产生费用" : profiles[0]?.model + " · 已授权") : "先配置 AI 并确认发送范围，已填内容会保留。"}</small>
         </div>
         <Button loading={busy} disabled={authorized && (!selected.length || plan.blocked || !!estimateError || parsing || !valid(config))} onClick={start}>
@@ -161,7 +167,7 @@ export function Prepare({ draft, setDraft, documents, refreshDocuments, configur
   </div>;
 }
 
-export function Task({ id, documents, setDraft, authorized, configure }: Shared & { id: string }) {
+export function Task({ id, documents, draft, setDraft, authorized, configure }: Shared & { id: string; draft: Draft }) {
   const { consentId } = useWorkflow();
   const [job, setJob] = useState<JobDto>();
   const [points, setPoints] = useState<KnowledgePointDto[]>([]);
@@ -213,16 +219,30 @@ export function Task({ id, documents, setDraft, authorized, configure }: Shared 
   const { gap, missing } = coverage(valid(config) ? config : DEFAULT_CONFIG, selected);
   const visible = points.filter(p => !filter || p.document_id === filter || p.category === filter);
   const name = (id: string) => documents.find(d => d.id === id)?.original_name;
+  const original: Draft = {
+    ids: job?.scope_error ? [] : job?.document_ids ?? [],
+    ranges: job?.ranges ?? {},
+    manual: job?.auto_generate === false,
+    config: job?.status === "completed" ? config : job?.question_config ?? DEFAULT_CONFIG,
+  };
+  const otherDraft = draft.ids.length > 0 && (draft.manual !== original.manual ||
+    types.some(t => draft.config[t] !== original.config[t]) || draft.ids.length !== original.ids.length ||
+    draft.ids.some((id, i) => id !== original.ids[i] || (draft.ranges?.[id]?.from ?? 1) !== original.ranges?.[id]?.from ||
+      (draft.ranges?.[id]?.to ?? documents.find(d => d.id === id)?.block_count) !== original.ranges?.[id]?.to));
   const back = () => {
-    if (job?.job_type === "extraction") setDraft(d => ({ ...d, ids: job.document_ids ?? d.ids,
-      ranges: job.ranges ?? {}, manual: job.auto_generate === undefined ? d.manual : !job.auto_generate,
-      config: job.status === "completed" ? config : job.question_config ?? d.config }));
+    if (job) setDraft({ ...original, saved: draft.saved ?? (otherDraft ? draft : undefined) });
     navigate("prepare");
   };
+  const returnButtons = <>
+    <Button variant="secondary" onClick={back}>{job?.scope_error ? "返回准备重新选材" : otherDraft ? "按原材料调整" : "返回准备"}</Button>
+    {otherDraft && <Button variant="ghost" onClick={() => navigate("prepare")}>回到当前草稿</Button>}
+  </>;
+  const operation = job?.mode === "regenerate" ? "单题重新生成" : job?.mode === "fill" ? "补题" : "生成题目";
   return <div className="prepare-body">
-    <h1>{job?.status === "completed" ? "选择考点" : job?.quiz_record_id ? "生成题目" : "抽取考点"}</h1>
+    <h1>{job?.status === "completed" ? "选择考点" : job?.quiz_record_id ? operation : "抽取考点"}</h1>
     <div className="paper">
       {error && <p className="warning" role="alert">{error}</p>}
+      {job?.scope_error && <p className="warning" role="alert">{job.scope_error} 已有试卷和导出仍保留。</p>}
       {job?.document_ids && <div className="task-material">{job.document_ids.map(i => {
         const range = job.ranges?.[i];
         return <p key={i}>{name(i)}{describeRange(range)}
@@ -232,17 +252,17 @@ export function Task({ id, documents, setDraft, authorized, configure }: Shared 
         {job && <div role="status">
           <h2>{job.status === "interrupted" ? "任务已中断" : job.stage}</h2>
           <p>{job.error?.message}</p>
-          {job.status === "interrupted" && <p>继续后仅处理未完成部分。请使用原服务和模型。</p>}
+          {job.status === "interrupted" && !job.scope_error && <p>继续后仅处理未完成部分。请使用原服务和模型。</p>}
           <p className="my-3">已处理 {job.current} / {job.total}{job.failed_count ? " · 失败 " + job.failed_count : ""}</p>
           <Progress value={100 * job.current / Math.max(1, job.total)} label="任务进度" />
         </div>}
         <div className="line mt-5">
-          {(!active || error) && <Button variant="secondary" onClick={back}>返回准备</Button>}
+          {(!active || error) && returnButtons}
           {(active || job?.status === "interrupted") &&
             <Button variant="secondary" disabled={busy} onClick={() => void run(async () => {
               await api.cancelJob(id); setEpoch(n => n+1);
             })}>取消任务</Button>}
-          {job?.status === "interrupted" ? <Button loading={busy} onClick={() => {
+          {job?.status === "interrupted" ? !job.scope_error && <Button loading={busy} onClick={() => {
             if (!authorized) return configure();
             void run(async () => { await api.resumeJob(id, consentId ?? undefined); setEpoch(n => n+1); });
           }}>{authorized ? "继续任务" : "配置 AI 服务"}</Button> :
@@ -276,8 +296,8 @@ export function Task({ id, documents, setDraft, authorized, configure }: Shared 
           <details><summary>{name(p.document_id)} · {p.locator_label} · 对照原文</summary>{p.source_text}</details>
         </div>)}
         <div className="launch">
-          <Button variant="secondary" onClick={back}>返回准备</Button>
-          <Button loading={busy} disabled={!!gap || !valid(config)} onClick={() => {
+          {returnButtons}
+          <Button loading={busy} disabled={!!job.scope_error || !!gap || !valid(config)} onClick={() => {
             if (!authorized) return configure();
             void run(async () => {
               const result = await api.createGenerationJob({ extraction_job_id: id, document_ids: job.document_ids,

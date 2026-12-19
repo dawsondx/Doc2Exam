@@ -144,7 +144,7 @@ export function Workbench() {
         <Button onClick={() => open("prepare")}>返回准备出卷</Button></div>
         : !loaded ? <p role="status">正在读取本机资料…</p>
         : page === "prepare" ? <Prepare {...{draft, setDraft, documents, refreshDocuments, configure, authorized}} />
-        : page === "task" ? <Task key={id} {...{id, documents, configure, authorized, setDraft}} />
+        : page === "task" ? <Task key={id} {...{id, documents, configure, authorized, draft, setDraft}} />
         : paper && <div key={paper.id}>
           <div className="paper-title"><h1>{quizRecordDisplayTitle(paper)}</h1></div>
           {page === "review" ? <>

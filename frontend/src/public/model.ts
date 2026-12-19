@@ -37,6 +37,7 @@ export const PUBLIC_LIMITS = {
   maxPerType: 15,
   chunkTokens: 4_000,
   maxExtractionChars: 24_000,
+  estimatedGenerationInputPerQuestion: 450,
   maxStoredDocuments: 9,
   defaultConcurrency: 3,
   maxConcurrency: 6,

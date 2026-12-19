@@ -1,7 +1,7 @@
 import type { BlockRanges } from "../types/api";
 import { EngineError, PUBLIC_LIMITS, type StoredDocument } from "./model";
 import { buildPrompt } from "./prompts";
-import { assembleChunks } from "./text";
+import { assembleChunks, distributeQuota, estimateTokens } from "./text";
 
 interface Material {
   id: string;
@@ -42,7 +42,7 @@ export function requestBlocks(blocks: StoredDocument["blocks"]) {
   return blocks.map(({ id, text }, i) => ({ id: blocks.length > 12 ? "b" + (i + 1) : id, text }));
 }
 
-export function extractionScope(documents: StoredDocument[], requested?: BlockRanges) {
+export function extractionScope(documents: StoredDocument[], requested?: BlockRanges, target = 12) {
   const plan = planScope(documents.map(d => ({ id: d.dto.id, blocks: d.blocks })), requested);
   if (plan.blocked || !plan.total || Object.keys(plan.ranges).length !== documents.length) {
     throw new EngineError(422, "INVALID_SCOPE", "部分文档没有可用的出题范围。", "请调整范围或取消勾选");
@@ -53,6 +53,10 @@ export function extractionScope(documents: StoredDocument[], requested?: BlockRa
   });
   const chunks = assembleChunks(blocks, PUBLIC_LIMITS.chunkTokens);
   // 所有组在首次调用前完成同一套预检，避免部分付费后才发现后续组无法发送。
-  for (const chunk of chunks) buildPrompt({ kind: "extraction", blocks: requestBlocks(chunk.blocks), quota: 1 });
-  return { ...plan, blocks, chunks };
+  const quotas = distributeQuota(chunks, target);
+  const inputTokens = chunks.reduce((sum, chunk, i) => {
+    const prompt = buildPrompt({ kind: "extraction", blocks: requestBlocks(chunk.blocks), quota: quotas[i] });
+    return sum + estimateTokens(prompt.system) + estimateTokens(prompt.user);
+  }, 0);
+  return { ...plan, blocks, chunks, quotas, inputTokens };
 }

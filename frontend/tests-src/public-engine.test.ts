@@ -1,4 +1,5 @@
-import { splitDocxItem } from "../src/public/text";
+import { estimateTokens, splitDocxItem } from "../src/public/text";
+import { buildPrompt } from "../src/public/prompts";
 import { coverage } from "../src/public/selection";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as engine from "../src/public/engine";
@@ -22,6 +23,16 @@ beforeEach(async () => {
       requires_source_review: true, created_at: null,
     });
   }
+  const blocks = state.points.map(p => ({
+    ...splitDocxItem("doc", p.content, "docx_paragraph", "段落")[0], id: p.source_block_id,
+  }));
+  state.documents.push({ blocks, dto: { id:"doc", original_name:"交接.docx", media_type:"docx",
+    size_bytes:200, page_count:null, block_count:8, parse_status:"ready", parse_error:null, created_at:null } });
+  state.jobs.push({
+    id:"e", job_type:"extraction", status:"completed", stage:"已完成", current:1, total:1, error:null,
+    document_id:"doc", quiz_record_id:null, ai_profile_id:PUBLIC_PROFILE_ID,
+    created_at:null, updated_at:null, finished_at:null, payload:{document_ids:["doc"], auto_generate:false},
+  });
 });
 
 afterEach(() => {
@@ -147,7 +158,7 @@ it("标题和正文可以含答案侧词语，答案专属段落或标记不能�
 async function automaticInput() {
   const state = await engine.ensureState();
   const blocks = splitDocxItem("policy", "工作人员必须按规定及时向部门报告。", "docx_paragraph", "段落 1");
-  state.documents.push({ blocks, dto: { id:"policy", original_name:"制度.docx", media_type:"docx",
+  state.documents.unshift({ blocks, dto: { id:"policy", original_name:"制度.docx", media_type:"docx",
     size_bytes:100, page_count:null, block_count:1, parse_status:"ready", parse_error:null, created_at:null } });
   const body = {
     document_ids:["policy"], consent_id:engine.createConsent(PUBLIC_PROFILE_ID).id,
@@ -181,6 +192,7 @@ it("重复触发与轮询不会多建卷或多调用，真实原文随题返回"
   await vi.waitFor(() => expect(state.quizzes[0]?.progress?.unreviewed).toBe(1));
   const generated = engine.getJob(job_id).generation_id;
   expect(engine.createGenerationJob({...body, extraction_job_id:job_id}).job_id).toBe(generated);
+  expect(engine.createGenerationJob({...body, selected_point_ids:state.quizzes[0].frozen_points!.map(p => p.id)}).job_id).toBe(generated);
   expect(caller).toHaveBeenCalledTimes(2);
   expect(state.quizzes).toHaveLength(1);
   expect(state.quizzes[0].questions![0].source).toMatchObject({document_name:"制度.docx",
@@ -227,6 +239,7 @@ it("同一材料换范围不复用旧考点，出题与出处逐字相同", asyn
   const { body, state } = await automaticInput();
   const blocks = state.documents[0].blocks;
   blocks.push(...splitDocxItem("policy", "值班主管交接时必须核对记录并签字。", "docx_paragraph", "段落 2"));
+  state.documents[0].dto.block_count = blocks.length;
   const input = (from:number) => ({...body, ranges:{ policy:{ from, to:from } }});
   const old = input(1);
   const next = input(2);
@@ -257,6 +270,7 @@ it("旧任务范围越界时停止恢复，不能把局部段落扩大到全文"
   const { state, body } = await automaticInput();
   const repeated = Array.from({ length:31 }, () => splitDocxItem("policy", "文".repeat(800), "docx_paragraph", "正文")[0]);
   state.documents[0].blocks = repeated;
+  state.documents[0].dto.block_count = repeated.length;
   const caller = vi.fn(() => new Promise<unknown>(() => {}));
   engine.configureEngineRuntime({ aiCaller:caller });
   const {job_id} = engine.createExtractionJob(body);
@@ -275,6 +289,7 @@ it("密集短段落只用一组，拒绝越界编号并把合法编号还原到�
     splitDocxItem("policy", i === 199 ? "培训负责人须在活动结束前核对签到表。" :
       "Training record " + (i+1) + " requires two signatures before filing.",
       "pdf_page", "第 " + (i+1) + " 页")[0]);
+  doc.dto.block_count = doc.blocks.length;
   const calls: AiTask[] = [];
   engine.configureEngineRuntime({ aiCaller:async task => {
     calls.push(task);
@@ -290,4 +305,90 @@ it("密集短段落只用一组，拒绝越界编号并把合法编号还原到�
   const points = engine.listPoints(job_id).items.filter(p => p.category === "职责");
   expect(points).toHaveLength(1);
   expect(points[0]).toMatchObject({source_block_id:doc.blocks[199].id, locator_label:"第 200 页"});
+});
+
+it("不传抽取 ID 也要核验所有考点，拒绝越界备选与缺失的抽取记录", async () => {
+  const state = await engine.ensureState();
+  const caller = vi.fn(async (task: AiTask) => response(task));
+  state.jobs[0].payload.ranges = {doc:{from:1,to:7}};
+  expect(() => start(1, {aiCaller:caller})).toThrow("重新选材");
+  state.jobs.length = 0;
+  expect(() => start(1, {aiCaller:caller})).toThrow("重新选材");
+  expect(caller).not.toHaveBeenCalled();
+  expect(state.quizzes).toHaveLength(0);
+});
+
+it("旧版只抽过末块前缀时，转生成、恢复、补题和重生成均不能重新发送原文", async () => {
+  const state = await engine.ensureState();
+  const caller = vi.fn(async (task: AiTask) => response(task));
+  const {job, quiz, consent} = start(1, {aiCaller:caller});
+  await vi.waitFor(() => expect(job().status).toBe("completed"));
+  const q = quiz().questions![0];
+  engine.reviewQuestion(q.id, "reject");
+  const [generation, extraction] = state.jobs;
+  // 模拟旧快照：生成也没有 ranges，考点的 source_text 却保存了整块。
+  const blocks = Array.from({length:31}, (_, i) => splitDocxItem("doc", i < 30 ? "文".repeat(799) :
+    "文".repeat(30) + "OUTSIDE-31".padEnd(770,"文"), "docx_paragraph", "段落")[0]);
+  state.documents[0].blocks = blocks;
+  state.documents[0].dto.block_count = blocks.length;
+  for (const point of state.points) {
+    point.source_block_id = blocks[30].id;
+    point.source_text = blocks[30].text;
+  }
+  delete generation.payload.ranges;
+  generation.status = "interrupted";
+  generation.payload.completed_slots = [];
+  expect(engine.getJob(generation.id).scope_error).toContain("重新选材");
+  expect(() => engine.resumeJob(generation.id)).toThrow("重新选材");
+  expect(() => engine.fillMissing(quiz().id,consent)).toThrow("重新选材");
+  expect(() => engine.regenerateQuestion(q.id,consent)).toThrow("重新选材");
+  delete extraction.payload.generation_id;
+  expect(() => engine.createGenerationJob({extraction_job_id:extraction.id, document_ids:["doc"],
+    question_config:quiz().question_config,selected_point_ids:["0"],consent_id:consent})).toThrow("重新选材");
+  expect(caller).toHaveBeenCalledTimes(1);
+  expect(quiz().questions![0].stem).toBe(q.stem);
+  expect(generation.status).toBe("interrupted");
+});
+
+it("旧短文补题与单题重做可从关联抽取还原范围，丢失原记录则不继续", async () => {
+  const state = await engine.ensureState();
+  const caller = vi.fn(async (task: AiTask) => response(task));
+  const {job,quiz,consent} = start(1,{aiCaller:caller});
+  await vi.waitFor(() => expect(job().status).toBe("completed"));
+  const q = quiz().questions![0];
+  for (const mode of ["regenerate","fill"]) {
+    if (mode === "fill") engine.reviewQuestion(q.id,"reject");
+    const result = mode === "fill" ? engine.fillMissing(quiz().id,consent) : engine.regenerateQuestion(q.id,consent);
+    await vi.waitFor(() => expect(engine.getJob(result.job_id).status).toBe("completed"));
+    const task = state.jobs[0];
+    task.status = "interrupted";
+    delete task.payload.ranges;
+    delete task.payload.document_ids;
+    delete task.payload.auto_generate;
+    expect(engine.getJob(task.id)).toMatchObject({mode,document_ids:["doc"],auto_generate:false,
+      ranges:{doc:{from:1,to:8}}});
+    const source = state.jobs.pop()!;
+    expect(() => engine.resumeJob(task.id)).toThrow("重新选材");
+    state.jobs.push(source);
+    engine.cancelJob(task.id);
+  }
+  expect(caller).toHaveBeenCalledTimes(3);
+});
+
+it("等字数密集段落按实际请求的完整提示词计入块标记和额度", async () => {
+  const { state, body } = await automaticInput();
+  const doc = state.documents[0];
+  const lines = Array.from({ length:350 }, (_, i) => "R" + String(i+1).padStart(4,"0") + " Confirm pass.");
+  doc.blocks = splitDocxItem("policy", lines.join(""), "docx_paragraph", "长段");
+  const compact = engine.estimate(body);
+  doc.blocks = lines.map(line => splitDocxItem("policy", line, "docx_paragraph", "短段")[0]);
+  const dense = engine.estimate(body);
+  const calls: AiTask[] = [];
+  engine.configureEngineRuntime({aiCaller:task => { calls.push(task); return new Promise(() => {}); }});
+  const job = engine.createExtractionJob(body);
+  const {system,user} = buildPrompt(calls[0]);
+  expect(dense.extraction_input_tokens).toBe(estimateTokens(system) + estimateTokens(user));
+  expect(dense.extraction_input_tokens!).toBeGreaterThan(compact.extraction_input_tokens! + 3000);
+  expect(dense.estimated_input_tokens).toBe(dense.extraction_input_tokens! + dense.generation_input_tokens!);
+  engine.cancelJob(job.job_id);
 });

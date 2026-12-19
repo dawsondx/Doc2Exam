@@ -23,7 +23,8 @@ export function describeRange(range?: BlockRange) {
   return " · 第 " + (range.from === range.to ? range.from : range.from + "–" + range.to) + " 块";
 }
 
-export interface Draft { ids: string[]; ranges?: BlockRanges; config: QuestionConfig; manual: boolean }
+interface Selection { ids: string[]; ranges?: BlockRanges; config: QuestionConfig; manual: boolean }
+export interface Draft extends Selection { saved?: Selection }
 export const blank: Draft = { ids: [], config: DEFAULT_CONFIG, manual: false };
 export function readDraft(): Draft {
   try {

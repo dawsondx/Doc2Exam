@@ -44,7 +44,6 @@ import { loadState, saveState } from "./store";
 import {
   buildSlots,
   dedupeCandidates,
-  distributeQuota,
   entailsSource,
   normalizeText,
   semanticNormalize,
@@ -205,10 +204,21 @@ function persist(immediate = false) {
 
 function jobDto(job: StoredJob): JobDto {
   const { payload, ...dto } = job;
-  return clone({
-    ...dto, ranges: payload.ranges, auto_generate: payload.auto_generate,
+  const result: JobDto = {
+    ...dto, ranges: payload.ranges, auto_generate: payload.auto_generate, mode: payload.mode,
     generation_id: payload.generation_id, document_ids: payload.document_ids, question_config: payload.question_config,
-  });
+  };
+  if (["interrupted", "cancelled", "partial", "failed"].includes(job.status) ||
+    (job.job_type === "extraction" && job.status === "completed" && !payload.generation_id)) {
+    try {
+      Object.assign(result, job.job_type === "generation" ? generationSource(job).snapshot : extractionSource(job).snapshot);
+    } catch (error) {
+      if (!(error instanceof EngineError)) throw error;
+      result.scope_error = error.message;
+      result.ranges = undefined;
+    }
+  }
+  return clone(result);
 }
 
 function findJob(id: string): StoredJob | undefined {
@@ -364,7 +374,8 @@ function createJob(input: {
   };
   current().jobs.unshift(job);
   current().jobs = current().jobs.filter((item, index) =>
-    index < 40 || (item.job_type === "extraction" && !item.payload.generation_id && item.status === "completed") || ["queued", "running", "interrupted"].includes(item.status));
+    index < 40 || (item.job_type === "extraction" && item.status === "completed") ||
+    ["queued", "running", "interrupted"].includes(item.status));
   persist();
   return job;
 }
@@ -615,9 +626,8 @@ function supplementCandidates(
 
 async function runExtraction(job: StoredJob) {
   const documents = selectedDocuments(job.payload.document_ids ?? []);
-  const { blocks, chunks } = extractionScope(documents, job.payload.ranges);
   const totalQ = job.payload.target_question_count ?? 12;
-  const quotas = distributeQuota(chunks, totalQ);
+  const { blocks, chunks, quotas } = extractionScope(documents, job.payload.ranges, totalQ);
   job.total = chunks.length;
   job.current = Math.min(job.current, chunks.length);
   updateJob(job, { total: chunks.length, stage: `切分为 ${chunks.length} 组文本块` });
@@ -740,12 +750,68 @@ function parseQuestion(raw: unknown, type: QuestionDto["question_type"]): Parsed
   };
 }
 
-function pointPool(quiz: QuizRecordDto, payload: JobPayload): KnowledgePointDto[] {
-  const ids = payload.point_ids ?? quiz.frozen_points?.map((point) => point.id) ?? [];
-  const pool = ids
-    .map((id) => findPoint(id))
-    .filter((point): point is KnowledgePointDto => Boolean(point));
-  return pool;
+function scopeChanged(): never {
+  throw new EngineError(409, "SCOPE_CHANGED", "无法核实原抽取边界，可能只抽取了部分段落。请返回准备页重新选材。", "已有试卷和导出仍保留");
+}
+
+// 旧版按勾选顺序 slice 到 24,000 字符，考点的 source_text 却从整块回填。
+// 只有全部块完整且旧提示词没有裁掉边缘空白时，才可复用无 ranges 的抽取。
+function extractionSource(job: StoredJob) {
+  const { document_ids: ids, ranges, auto_generate } = job.payload;
+  if (job.job_type !== "extraction" || !ids?.length || new Set(ids).size !== ids.length) scopeChanged();
+  const docs = selectedDocuments(ids);
+  if (docs.length !== ids.length || docs.some(d => d.dto.parse_status !== "ready" ||
+    d.dto.block_count !== d.blocks.length || d.blocks.some(b => b.document_id !== d.dto.id))) scopeChanged();
+  if (ranges !== undefined && (!ranges || Object.keys(ranges).length !== ids.length || ids.some(id => !ranges[id]))) scopeChanged();
+  let plan;
+  try {
+    plan = extractionScope(docs, ranges, job.payload.target_question_count);
+  } catch (error) {
+    if (error instanceof EngineError) scopeChanged();
+    throw error;
+  }
+  if (plan.full || job.total !== plan.chunks.length ||
+    (job.status === "completed" && job.current !== job.total) ||
+    (!ranges && plan.blocks.some(b => b.text.trim() !== b.text))) scopeChanged();
+  return {
+    snapshot: { document_ids: ids, ranges: plan.ranges, auto_generate: !!auto_generate },
+    blocks: new Map(plan.blocks.map(b => [b.id, b])),
+  };
+}
+
+function verifiedSource(points: KnowledgePointDto[], payload: JobPayload) {
+  const extraction = points.length ? findJob(points[0].extraction_job_id) : undefined;
+  if (!extraction || extraction.status !== "completed") scopeChanged();
+  const { snapshot, blocks } = extractionSource(extraction);
+  const ids = snapshot.document_ids;
+  if (payload.document_ids && JSON.stringify(payload.document_ids) !== JSON.stringify(ids)) scopeChanged();
+  if (payload.ranges && ids.some(id => payload.ranges?.[id]?.from !== snapshot.ranges[id].from ||
+    payload.ranges?.[id]?.to !== snapshot.ranges[id].to)) scopeChanged();
+  for (const point of points) {
+    const block = blocks.get(point.source_block_id);
+    if (!point.selectable || point.extraction_job_id !== extraction.id || !block ||
+      block.document_id !== point.document_id || (point.source_text !== undefined && point.source_text !== block.text)) scopeChanged();
+  }
+  return { extraction, snapshot, blocks, points };
+}
+
+function quizSource(quiz: QuizRecordDto, payload: JobPayload = {}) {
+  const frozen = quiz.frozen_points ?? [];
+  const ids = new Set(frozen.map(p => p.id));
+  if (ids.size !== frozen.length || (payload.point_ids &&
+    (new Set(payload.point_ids).size !== ids.size || payload.point_ids.some(id => !ids.has(id))))) scopeChanged();
+  const points = frozen.map(p => {
+    const point = findPoint(p.id);
+    if (!point || point.content !== p.content) scopeChanged();
+    return point;
+  });
+  return verifiedSource(points, payload);
+}
+
+function generationSource(job: StoredJob) {
+  const quiz = job.quiz_record_id && findQuiz(job.quiz_record_id);
+  if (!quiz || quiz.id !== job.payload.quiz_record_id) scopeChanged();
+  return quizSource(quiz, job.payload);
 }
 
 interface RateLimitGate {
@@ -759,6 +825,7 @@ async function generateSlot(input: {
   question: QuestionDto;
   plan: SlotPlan;
   pool: KnowledgePointDto[];
+  blocks: Map<string, SourceBlock>;
   candidates: string[];
   preferred?: string;
   rateGate: RateLimitGate;
@@ -792,8 +859,9 @@ async function generateSlot(input: {
     const point = pool.find((item) => item.id === pointId);
     if (!point) continue;
     beforeSend(job);
-    const block = findBlock(point.source_block_id);
-    const blockText = block?.text ?? "";
+    const block = input.blocks.get(point.source_block_id);
+    if (!block) scopeChanged();
+    const blockText = block.text;
     const task: AiTask = {
       kind: "question",
       question_type: plan.question_type,
@@ -928,6 +996,7 @@ async function runGeneration(job: StoredJob) {
   const quiz = job.payload.quiz_record_id ? findQuiz(job.payload.quiz_record_id) : undefined;
   if (!quiz) throw new EngineError(404, "QUIZ_NOT_FOUND", "试卷不存在。", "返回历史列表");
 
+  const { points, blocks } = generationSource(job);
   const config = clampConfig(job.payload.question_config ?? quiz.question_config);
   quiz.question_config = { ...config };
   quiz.questions = quiz.questions ?? [];
@@ -962,7 +1031,7 @@ async function runGeneration(job: StoredJob) {
   const targetNumbers = new Set(targets.map((plan) => plan.slot_number));
   const occupied = new Set(quiz.questions.filter((q) => !targetNumbers.has(q.slot_number) && q.stem)
     .map((q) => q.knowledge_point_id));
-  const pool = pointPool(quiz, job.payload).filter((p) => !occupied.has(p.id));
+  const pool = points.filter((p) => !occupied.has(p.id));
   if (!pool.length) {
     throw new EngineError(409, "NO_POINTS", "没有可用考点，请返回上一步重新选择。", "返回选择考点");
   }
@@ -1002,6 +1071,7 @@ async function runGeneration(job: StoredJob) {
           question,
           plan,
           pool,
+          blocks,
           candidates: pool.filter(p => p.eligible_types.includes(plan.question_type)).map(p => p.id),
           preferred: assignment[plan.slot_number],
           rateGate,
@@ -1216,14 +1286,8 @@ export function resumeJob(id: string, consentId?: string) {
   }
   if (job.quiz_record_id) ensureIdle(job.quiz_record_id, job.id);
   checkJobAccess(job, consentId);
-  if (job.job_type === "extraction") {
-    const docs = selectedDocuments(job.payload.document_ids ?? []);
-    const plan = extractionScope(docs, job.payload.ranges);
-    if (docs.length !== job.payload.document_ids?.length || plan.full) {
-      throw new EngineError(409, "SCOPE_CHANGED", "无法安全恢复原抽取边界。", "请返回准备页核对范围后重新抽取");
-    }
-    job.payload.ranges = plan.ranges;
-  }
+  const source = job.job_type === "extraction" ? extractionSource(job) : generationSource(job);
+  Object.assign(job.payload, source.snapshot);
   if (consentId) job.payload.consent_id = consentId;
   job.status = "queued";
   job.error = null;
@@ -1309,10 +1373,12 @@ export function estimate(body: Record<string, unknown>): EstimateDto {
   const config = clampConfig(body.question_config);
   const total = totalQuestions(config);
   const docs = Array.isArray(body.document_ids) ? body.document_ids.map(String) : [];
-  const input = docs.length ? extractionScope(selectedDocuments(docs), body.ranges as BlockRanges)
-    .chunks.reduce((sum, chunk) => sum + chunk.tokens, 0) : 0;
+  const input = docs.length ? extractionScope(selectedDocuments(docs), body.ranges as BlockRanges, total).inputTokens : 0;
+  const generation = total * PUBLIC_LIMITS.estimatedGenerationInputPerQuestion;
   return {
-    estimated_input_tokens: Math.round(input * 1.15) + total * 220,
+    estimated_input_tokens: input + generation,
+    extraction_input_tokens: input,
+    generation_input_tokens: generation,
     estimated_output_tokens: total * 420,
     estimated_cost: {
       value: null,
@@ -1334,8 +1400,8 @@ export function createExtractionJob(body: Record<string, unknown>) {
   if (selected.length !== documentIds.length || selected.some(doc => doc.dto.parse_status !== "ready")) {
     throw new EngineError(409, "DOCUMENT_NOT_READY", "部分文档尚未就绪。", "请重新选择文档");
   }
-  const { ranges, chunks } = extractionScope(selected, body.ranges as BlockRanges);
   const target = Math.max(1, Math.min(60, Number(body.target_question_count) || 12));
+  const { ranges, chunks } = extractionScope(selected, body.ranges as BlockRanges, target);
   const active = current().jobs.find(j => j.job_type === "extraction" &&
     ["queued", "running", "interrupted"].includes(j.status) &&
     JSON.stringify(j.payload.document_ids) === JSON.stringify(documentIds) &&
@@ -1392,7 +1458,9 @@ export function bulkSelectPoints(ids: string[], selected: boolean) {
 // ---------------------------------------------------------------------------
 
 export function createGenerationJob(body: Record<string, unknown>) {
-  const extraction = body.extraction_job_id ? findJob(String(body.extraction_job_id)) : undefined;
+  const pointIds = Array.isArray(body.selected_point_ids) ? body.selected_point_ids.map(String) : [];
+  const extractionId = body.extraction_job_id ? String(body.extraction_job_id) : findPoint(pointIds[0])?.extraction_job_id;
+  const extraction = extractionId ? findJob(extractionId) : undefined;
   if (extraction?.payload.generation_id) {
     const existing = findJob(extraction.payload.generation_id);
     if (existing?.quiz_record_id && findQuiz(existing.quiz_record_id)) {
@@ -1407,25 +1475,17 @@ export function createGenerationJob(body: Record<string, unknown>) {
   const config = clampConfig(body.question_config);
   const total = totalQuestions(config);
   if (total < 1) throw new EngineError(400, "CONFIG_EMPTY", "题目数量不能为 0。", "返回配置题目");
-  const pointIds = Array.isArray(body.selected_point_ids)
-    ? body.selected_point_ids.map(String)
-    : [];
   const points = current().points.filter((point) => pointIds.includes(point.id) && point.selected);
   if (points.length < total) {
     throw new EngineError(409, "NOT_ENOUGH_POINTS", `已选 ${points.length} 个考点，至少需要 ${total} 个。`, "返回选择考点");
   }
-  const documentIds = Array.isArray(body.document_ids) ? body.document_ids.map(String) : [];
-  if (body.extraction_job_id && extraction?.job_type !== "extraction") {
-    throw new EngineError(404, "JOB_NOT_FOUND", "找不到抽取任务。", "请重新选择文档");
-  }
-  if (extraction) {
-    checkJobAccess(extraction, String(body.consent_id));
-    if (extraction.status !== "completed" || points.some(p => p.extraction_job_id !== extraction.id || !p.selectable)
-      || JSON.stringify(documentIds) !== JSON.stringify(extraction.payload.document_ids)
-      || selectedDocuments(documentIds).length !== documentIds.length) {
-      throw new EngineError(409, "INVALID_EXTRACTION", "文档或考点已变化。", "请重新抽取");
-    }
-  }
+  if (points.length !== pointIds.length) scopeChanged();
+  const source = verifiedSource(points, {
+    document_ids: Array.isArray(body.document_ids) ? body.document_ids.map(String) : undefined,
+  });
+  if (source.extraction !== extraction) scopeChanged();
+  checkJobAccess(source.extraction, String(body.consent_id));
+  const documentIds = source.snapshot.document_ids;
   if (coverage(config, points).gap) {
     throw new EngineError(409, "INSUFFICIENT_POINT_MATCHING", "所选考点无法覆盖全部题型。", "增选考点或减少题数");
   }
@@ -1458,16 +1518,15 @@ export function createGenerationJob(body: Record<string, unknown>) {
     total,
     quizRecordId: quiz.id,
     payload: {
-      document_ids: documentIds,
+      ...source.snapshot,
       quiz_record_id: quiz.id,
-      ranges: extraction?.payload.ranges,
       point_ids: points.map(p => p.id),
       question_config: config,
       consent_id: String(body.consent_id),
       mode: "full",
     },
   });
-  if (extraction) extraction.payload.generation_id = job.id;
+  source.extraction.payload.generation_id = job.id;
   void runJob(job.id);
   return { job_id: job.id, quiz_record_id: quiz.id };
 }
@@ -1504,6 +1563,7 @@ export function fillMissing(quizId: string, consentId: string) {
     total: missing,
     quizRecordId: quiz.id,
     payload: {
+      ...quizSource(quiz).snapshot,
       quiz_record_id: quiz.id,
       point_ids: quiz.frozen_points?.map((point) => point.id) ?? [],
       question_config: quiz.question_config as unknown as QuestionConfig,
@@ -1526,6 +1586,7 @@ export function regenerateQuestion(questionId: string, consentId: string) {
     total: 1,
     quizRecordId: quiz.id,
     payload: {
+      ...quizSource(quiz).snapshot,
       quiz_record_id: quiz.id,
       question_id: question.id,
       point_ids: quiz.frozen_points?.map((point) => point.id) ?? [],
@@ -1619,7 +1680,7 @@ export function patchQuestion(id: string, body: Record<string, unknown>) {
       );
     }
     const point = findPoint(requestedPointId);
-    const block = point ? findBlock(point.source_block_id) : undefined;
+    const block = point ? quizSource(quiz).blocks.get(point.source_block_id) : undefined;
     if (!point || !block || !frozen.eligible_types.includes(question.question_type) ||
         (frozen.used && requestedPointId !== question.knowledge_point_id)) {
       throw new EngineError(422, "POINT_UNAVAILABLE", "该考点已用、题型不符或原文缺失。", "请选择其他可用考点");

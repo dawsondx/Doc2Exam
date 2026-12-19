@@ -45,7 +45,9 @@ export interface SourceBlockSummary {
 }
 
 export interface JobDto {
-  /** 公开版恢复抽取任务时还原当时所选文档与题型。 */
+  /** 公开版恢复原任务时使用，旧数据由引擎从抽取任务核实。 */
+  mode?: "full" | "fill" | "regenerate";
+  scope_error?: string;
   document_ids?: string[];
   ranges?: BlockRanges;
   auto_generate?: boolean;
@@ -194,6 +196,8 @@ export interface QuizRecordDto {
 }
 
 export interface EstimateDto {
+  extraction_input_tokens?: number;
+  generation_input_tokens?: number;
   estimated_input_tokens: number;
   estimated_output_tokens: number;
   estimated_cost: {
