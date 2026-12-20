@@ -1,10 +1,8 @@
 import * as pdfjs from "pdfjs-dist";
-import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+import pdfWorkerSource from "pdfjs-dist/build/pdf.worker.min.mjs?raw";
 import mammoth from "mammoth";
 import { EngineError, PUBLIC_LIMITS, type SourceBlock } from "./model";
 import { splitDocxItem, splitPdfPage } from "./text";
-
-pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 export interface ParseResult {
   blocks: SourceBlock[];
@@ -41,24 +39,18 @@ function capBlocks(blocks: SourceBlock[]): { blocks: SourceBlock[]; truncated: b
 }
 
 async function extractPdf(documentId: string, buffer: ArrayBuffer): Promise<ParseResult> {
-  let document: pdfjs.PDFDocumentProxy;
-  const task = pdfjs.getDocument({ data: new Uint8Array(buffer) });
+  let task: pdfjs.PDFDocumentLoadingTask | undefined;
   try {
-    document = await task.promise;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (/password|encrypt/i.test(message)) {
-      throw new EngineError(422, "DOCUMENT_ENCRYPTED", "文档已加密，无法解析。", "解除密码后重试");
-    }
-    throw new EngineError(422, "DOCUMENT_PARSE_FAILED", "文档无法解析，可能已损坏或格式特殊。", "更换文件");
-  }
-
-  try {
+    // Keep one script URL for the page. The preview server may stop before the first upload.
+    pdfjs.GlobalWorkerOptions.workerSrc ||= URL.createObjectURL(
+      new Blob([pdfWorkerSource], { type: "text/javascript" }),
+    );
+    task = pdfjs.getDocument({ data: new Uint8Array(buffer) });
+    const document = await task.promise;
     const totalPages = document.numPages;
     const pageLimit = Math.min(totalPages, PUBLIC_LIMITS.maxPdfPages);
     const blocks: SourceBlock[] = [];
     let lowTextPages = 0;
-    let emptyPages = 0;
     let pagesRead = 0;
 
     for (let pageNumber = 1; pageNumber <= pageLimit; pageNumber += 1) {
@@ -79,38 +71,44 @@ async function extractPdf(documentId: string, buffer: ArrayBuffer): Promise<Pars
       if (line) lines.push(line);
       const pageText = lines.join("\n").replaceAll("\u0000", "");
       const printable = pageText.replace(/\s/g, "").length;
-      if (printable < 20) {
-        lowTextPages += 1;
-        if (!printable) emptyPages += 1;
-      }
+      if (printable < 20) lowTextPages += 1;
       blocks.push(...splitPdfPage(documentId, pageText, pageNumber));
       if (blocks.reduce((sum, block) => sum + block.text.length, 0) >= PUBLIC_LIMITS.maxDocumentChars) break;
     }
 
+    const capped = capBlocks(blocks);
+    if (!capped.blocks.length) {
+      throw new EngineError(422, "DOCUMENT_NO_TEXT", "PDF 没有可提取的文字，请先完成 OCR 或更换文件。");
+    }
     if (totalPages > 0 && lowTextPages / pageLimit >= 0.8) {
-      if (emptyPages === pageLimit) {
-        throw new EngineError(422, "DOCUMENT_NO_TEXT", "文档没有可用于出题的文字。", "更换文件或先完成 OCR");
-      }
       throw new EngineError(
         422,
         "SCANNED_PDF_UNSUPPORTED",
-        "检测到扫描件，当前版本不支持 OCR。",
+        "疑似扫描件，请先用可信工具完成 OCR 后再上传。",
         "先用受信任工具完成 OCR 后再上传",
       );
     }
 
-    const capped = capBlocks(blocks);
-    if (!capped.blocks.length) {
-      throw new EngineError(422, "DOCUMENT_NO_TEXT", "文档没有可用于出题的文字。", "更换文件或先完成 OCR");
-    }
     return {
       blocks: capped.blocks,
       pageCount: totalPages,
       truncated: capped.truncated || totalPages > pagesRead,
       preview: capped.blocks.map((block) => block.text).join(" ").slice(0, 300),
     };
+  } catch (error) {
+    if (error instanceof EngineError) throw error;
+    if (error instanceof Error && error.name === "PasswordException") {
+      throw new EngineError(422, "DOCUMENT_ENCRYPTED", "PDF 已加密，请解除密码后再上传。");
+    }
+    if (error instanceof Error && error.name === "InvalidPDFException") {
+      throw new EngineError(422, "DOCUMENT_PARSE_FAILED", "PDF 文件无效或不完整，请重新导出后再上传。");
+    }
+    if (!task || (error instanceof Error && /worker|dynamically imported module/i.test(error.message))) {
+      throw new EngineError(503, "PDF_WORKER_FAILED", "PDF 解析组件未能启动。请确认服务正在运行，刷新页面或换用其他浏览器后重新选择文件。");
+    }
+    throw new EngineError(422, "DOCUMENT_PARSE_FAILED", "无法读取 PDF 内容，请用阅读器确认能正常打开，或重新导出后再上传。");
   } finally {
-    void task.destroy();
+    void task?.destroy();
   }
 }
 
