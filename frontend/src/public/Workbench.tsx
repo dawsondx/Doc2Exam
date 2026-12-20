@@ -13,6 +13,7 @@ import type { DocumentDto, JobDto, QuizRecordDto } from "../types/api";
 import { PUBLIC_PROFILE_ID } from "./model";
 import { Prepare, Task } from "./Prepare";
 import { Publish } from "./Publish";
+import { getPersistError, retryPersist, subscribePersistError, type PersistErrorInfo } from "./store";
 import { describeRange, blank, draftLabel, navigate, problem, readDraft, readRoute, switchDraft, type Draft, type Selection } from "./workflow";
 import "./workbench.css";
 
@@ -33,6 +34,10 @@ export function Workbench() {
   const [draft, setDraft] = useState(readDraft);
   const [pending, setPending] = useState<ReturnType<typeof switchDraft>>();
   const [storageError, setStorageError] = useState<"failed" | "retryFailed">();
+  const [persistError, setPersistError] = useState<PersistErrorInfo | null>(() => getPersistError());
+  const [persistRetryFailed, setPersistRetryFailed] = useState(false);
+  const [reviewDirty, setReviewDirty] = useState(false);
+  const [pendingLeave, setPendingLeave] = useState<(() => void) | null>(null);
   const [documents, setDocuments] = useState<DocumentDto[]>([]);
   const [history, setHistory] = useState<QuizRecordDto[]>([]);
   const [jobs, setJobs] = useState<JobDto[]>([]);
@@ -59,11 +64,21 @@ export function Workbench() {
     }
   }, [draft]);
   useEffect(() => { saveDraft(); }, [saveDraft]);
+  useEffect(() => subscribePersistError((next) => {
+    setPersistError(next);
+    if (!next) setPersistRetryFailed(false);
+  }), []);
+  const handleRetryPersist = useCallback(async () => {
+    const ok = await retryPersist();
+    setPersistRetryFailed(!ok);
+  }, []);
   useEffect(() => {
     function change() {
       setRoute(readRoute());
       setLibrary(false);
       setPending(undefined);
+      setPendingLeave(null);
+      setReviewDirty(false);
       setSettings(false);
       setLoaded(false);
       window.scrollTo(0, 0);
@@ -104,6 +119,13 @@ export function Workbench() {
     setLibrary(false);
     navigate(path);
   };
+  const guardNavigation = useCallback((action: () => void) => {
+    if (page === "review" && reviewDirty) {
+      setPendingLeave(() => action);
+      return;
+    }
+    action();
+  }, [page, reviewDirty]);
   function prepare(next: Draft) {
     setPending(undefined);
     setDraft(next);
@@ -125,16 +147,16 @@ export function Workbench() {
       <button className="mobile-tools" onClick={() => setLibrary(!library)} aria-expanded={library}>文档与历史</button>
       <nav aria-label="出卷流程">{["准备出卷","审校","导出"].map((title,i) =>
         <button key={title} aria-current={i === current ? "step" : undefined} disabled={i > 0 && !paper}
-          onClick={() => open(links[i])}><span>0{i+1}</span>{title}</button>)}</nav>
+          onClick={() => { if (i !== current) guardNavigation(() => open(links[i])); }}><span>0{i+1}</span>{title}</button>)}</nav>
       {isPublicMockAi && <small className="test-tag">测试模式</small>}
       <button className="ai-link" onClick={configure} aria-label="AI 配置">
         <Icon name="sliders" size={17} />AI 配置{authorized && <Icon name="circleCheck" size={15} />}</button>
     </header>
     <aside className={"shelf" + (library ? " opened" : "")} aria-label="资料与试卷">
-      <Button variant="secondary" onClick={() => openDraft(blank)}>
+      <Button variant="secondary" onClick={() => guardNavigation(() => openDraft(blank))}>
         <Icon name="plus" size={16} />新建试卷</Button>
       {recent.length > 0 && <><h3>进行中</h3>{recent.map(job =>
-        <button className="shelf-item" key={job.id} onClick={() => open("task/" + job.id)}>
+        <button className="shelf-item" key={job.id} onClick={() => guardNavigation(() => open("task/" + job.id))}>
           {job.status === "completed" ? "选择考点" : job.status === "interrupted" ? "任务中断" : job.stage}
           <small>{job.document_ids?.map(i => {
             const range = job.ranges?.[i];
@@ -143,14 +165,17 @@ export function Workbench() {
           }).join("、") || history.find(q => q.id === job.quiz_record_id)?.documents?.[0]}</small>
         </button>)}</>}
       <h3>文档 <span>{documents.length}</span></h3>
-      {documents.map(doc => <button className="shelf-item" key={doc.id} onClick={() => {
-        if (doc.parse_status === "ready") setDraft(d => ({ ...d, ids: [doc.id] }));
-        open("prepare");
-      }}><span><Icon name="file" size={15} />{doc.original_name}</span></button>)}
+      {documents.map(doc => <button className="shelf-item" key={doc.id} onClick={() => guardNavigation(() => {
+        if (doc.parse_status === "ready") {
+          openDraft({ ids: [doc.id], ranges: {}, config: draft.config, manual: draft.manual });
+        } else {
+          open("prepare");
+        }
+      })}><span><Icon name="file" size={15} />{doc.original_name}</span></button>)}
       <h3>历史试卷 <span>{history.length}</span></h3>
       <ul aria-label="历史试卷列表">{history.map(record => record.id === paper?.id ? paper : record).map(q => <li key={q.id}>
         <button className="shelf-item" aria-current={q.id === paper?.id ? "page" : undefined}
-          onClick={() => open("review/" + q.id)}>
+          onClick={() => { if (!(page === "review" && id === q.id)) guardNavigation(() => open("review/" + q.id)); }}>
           {quizRecordDisplayTitle(q)}
           <small>{q.created_at && new Date(q.created_at).toLocaleString("zh-CN", {month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"})} · {q.progress?.target} 题 · {
             q.status === "exported" ? "已导出" : q.status === "ready" ? "可导出" : "草稿"}</small>
@@ -160,6 +185,12 @@ export function Workbench() {
         Dawson 聊 AI 提效 <Icon name="external" size={13} /></a>
     </aside>
     <main className={"desk-main " + page}>
+      {persistError && <div className="warning draft-warning persist-warning">
+        <p role="alert">{persistRetryFailed
+          ? "重试保存失败，浏览器本地存储仍无法写入。刷新将丢失最新修改，请清理存储空间或尽快导出。"
+          : persistError.message}</p>
+        <Button variant="secondary" onClick={() => void handleRetryPersist()}>重试保存</Button>
+      </div>}
       {storageError && <div className="warning draft-warning">
         <p role="alert">{storageError === "retryFailed"
           ? "重试失败，草稿未保存。刷新会丢失修改，请记下范围、题量和模式。"
@@ -176,7 +207,13 @@ export function Workbench() {
           <div className="paper-title"><h1>{quizRecordDisplayTitle(paper)}</h1></div>
           {page === "review" ? <>
             {!authorized && <button className="warning" onClick={configure}>补题和重新生成前，请先完成 AI 配置与授权 →</button>}
-            <ReviewPage publicView onFill={job => open("task/" + job)} />
+            <ReviewPage
+              publicView
+              authorized={authorized}
+              onFill={job => open("task/" + job)}
+              onDirtyChange={setReviewDirty}
+              onNavigate={path => guardNavigation(() => open(path))}
+            />
           </> : <Publish quiz={paper} refreshList={refreshList} />}
         </div>}
     </main>
@@ -186,6 +223,21 @@ export function Workbench() {
         <p>{draftLabel(pending.discarded, documents)}</p>
       </div>} confirmLabel="丢弃并继续" onCancel={() => setPending(undefined)}
       onConfirm={() => { if (pending) prepare(pending.next); }} />
+    <ConfirmDialog
+      open={Boolean(pendingLeave)}
+      title="有未保存的编辑"
+      tone="warning"
+      description="当前审校页面还有未保存的题目修改，离开后将丢失这些修改。确认离开吗？"
+      confirmLabel="放弃修改并离开"
+      cancelLabel="留在当前页"
+      onCancel={() => setPendingLeave(null)}
+      onConfirm={() => {
+        const action = pendingLeave;
+        setPendingLeave(null);
+        setReviewDirty(false);
+        action?.();
+      }}
+    />
     {settings && <Settings close={() => setSettings(false)} />}
   </div>;
 }

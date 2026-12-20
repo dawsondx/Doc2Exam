@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as api from "../api/endpoints";
 import { ApiError } from "../api/client";
 import { useWorkflow } from "../store";
@@ -69,21 +69,44 @@ function QuestionCard({
   activeId,
   regenerate,
   publicView,
+  authorized,
+  onDirtyChange,
 }: {
   publicView: boolean;
   question: QuestionDto;
   frozenPoints: FrozenPointDto[];
   activeId: string | null;
   regenerate: (question: QuestionDto) => void;
+  authorized: boolean;
+  onDirtyChange?: (questionId: string, dirty: boolean) => void;
 }) {
-  const { quizRecordId, consentId, refreshQuiz } = useWorkflow();
+  const { quizRecordId, refreshQuiz } = useWorkflow();
   const { push } = useToast();
   const [deleting, setDeleting] = useState(false);
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
   const regenerating = activeId === question.id;
+  const quizLocked = Boolean(activeId);
   const [expandedSource, setExpandedSource] = useState(false);
   const [form, setForm] = useState(() => buildEditForm(question));
+  const baseline = useMemo(() => buildEditForm(question), [question]);
+  const isDirty = editing && (
+    form.stem !== baseline.stem ||
+    form.explanation !== baseline.explanation ||
+    form.answer !== baseline.answer ||
+    form.acceptable_answers !== baseline.acceptable_answers ||
+    form.correctIndex !== baseline.correctIndex ||
+    form.knowledge_point_id !== baseline.knowledge_point_id ||
+    form.options.some((opt, index) => opt !== baseline.options[index])
+  );
+
+  useEffect(() => {
+    onDirtyChange?.(question.id, isDirty);
+  }, [question.id, isDirty, onDirtyChange]);
+
+  useEffect(() => () => {
+    onDirtyChange?.(question.id, false);
+  }, [question.id, onDirtyChange]);
 
   useEffect(() => {
     if (!publicView || !editing) return;
@@ -417,7 +440,7 @@ function QuestionCard({
           <>
             <Button
               loading={busy}
-              disabled={!canSaveEdit}
+              disabled={!canSaveEdit || quizLocked}
               onClick={() =>
                 void run(async () => {
                   const body: Record<string, unknown> = {
@@ -450,14 +473,14 @@ function QuestionCard({
           </>
         ) : (
           <>
-            <Button variant="secondary" disabled={regenerating} onClick={openEdit}>
+            <Button variant="secondary" disabled={quizLocked || busy} onClick={openEdit}>
               <Icon name="pen" size={14} />
               {question.stem ? "编辑" : "手动填写"}
             </Button>
             <Button
               variant="secondary"
               loading={regenerating}
-              disabled={!consentId || busy || Boolean(activeId)}
+              disabled={!authorized || busy || quizLocked}
               onClick={() => regenerate(question)}
             >
               <Icon name="refresh" size={14} />
@@ -466,7 +489,7 @@ function QuestionCard({
             <Button
               variant="secondary"
               loading={busy}
-              disabled={regenerating || question.validation_state !== "passed"}
+              disabled={quizLocked || busy || question.validation_state !== "passed"}
               onClick={() => void run(() => api.reviewQuestion(question.id, "approve"), "已通过复核")}
             >
               <Icon name="check" size={14} />
@@ -475,7 +498,7 @@ function QuestionCard({
             <Button
               variant="danger"
               loading={busy}
-              disabled={regenerating || question.review_state === "rejected"}
+              disabled={quizLocked || busy || question.review_state === "rejected"}
               onClick={() => void run(() => api.reviewQuestion(question.id, "reject"), "已驳回,槽位计为缺失")}
             >
               <Icon name="x" size={14} />
@@ -484,7 +507,7 @@ function QuestionCard({
             <Button
               variant="ghost"
               loading={busy}
-              disabled={regenerating || !question.stem}
+              disabled={quizLocked || busy || !question.stem}
               onClick={() => publicView ? setDeleting(true) : void run(() => api.deleteQuestion(question.id), "已清空槽位")}
             >
               <Icon name="trash" size={14} />
@@ -533,21 +556,53 @@ function SourcePanel({ question }: { question: QuestionDto }) {
   </aside>;
 }
 
-export function ReviewPage({ publicView = false, onFill }: { publicView?: boolean; onFill?: (id: string) => void }) {
-  const { quiz, quizRecordId, refreshQuiz, refreshJobs, consentId, goto, setGenerationJobId } = useWorkflow();
+export function ReviewPage({
+  publicView = false,
+  onFill,
+  authorized,
+  onDirtyChange,
+  onNavigate,
+}: {
+  publicView?: boolean;
+  onFill?: (id: string) => void;
+  authorized?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
+  onNavigate?: (path: string) => void;
+}) {
+  const { quiz, quizRecordId, refreshQuiz, refreshJobs, consentId, profiles, activeProfileId, goto, setGenerationJobId } = useWorkflow();
   const { push } = useToast();
   const [activeId, setActiveId] = useState<string | null>(null);
   const [regenJob, setRegenJob] = useState<{ id: string; slot: number } | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [confirmBulkOpen, setConfirmBulkOpen] = useState(false);
   const [filter, setFilter] = useState<"all" | "pending" | "approved" | "issues" | "missing">("all");
+  const dirtyIdsRef = useRef(new Set<string>());
+
+  const activeProfile = profiles.find((p) => p.id === activeProfileId) ?? profiles[0];
+  const isAuthorized = authorized ?? (Boolean(consentId) && (!activeProfile || Boolean(activeProfile.compatible)));
+
+  const handleDirtyChange = useCallback((questionId: string, dirty: boolean) => {
+    if (dirty) dirtyIdsRef.current.add(questionId);
+    else dirtyIdsRef.current.delete(questionId);
+    onDirtyChange?.(dirtyIdsRef.current.size > 0);
+  }, [onDirtyChange]);
+
+  useEffect(() => {
+    const dirtySet = dirtyIdsRef.current;
+    dirtySet.clear();
+    onDirtyChange?.(false);
+    return () => {
+      dirtySet.clear();
+      onDirtyChange?.(false);
+    };
+  }, [quizRecordId, onDirtyChange]);
 
   useEffect(() => {
     if (quizRecordId) void refreshQuiz(quizRecordId);
   }, [quizRecordId, refreshQuiz]);
 
   async function regenerate(question: QuestionDto) {
-    if (!consentId || activeId) return;
+    if (!isAuthorized || !consentId || activeId) return;
     setActiveId(question.id);
     try {
       const result = await api.regenerateQuestion(question.id, consentId);
@@ -673,7 +728,13 @@ export function ReviewPage({ publicView = false, onFill }: { publicView?: boolea
         <h2 id="review-title">人工复核</h2>
         <span>已通过 {progress?.approved} / {progress?.target} · 待复核 {progress?.unreviewed} · 缺失 {progress?.missing}</span>
         {regenJob && <Button variant="secondary" onClick={() => void api.cancelJob(regenJob.id)}>取消重生成</Button>}
-        <Button disabled={!progress?.export_ready || Boolean(activeId)} onClick={() => { location.hash = "/export/" + quizRecordId; }}>下一步:导出</Button>
+        <Button
+          disabled={!progress?.export_ready || Boolean(activeId)}
+          onClick={() => {
+            if (onNavigate) onNavigate("export/" + quizRecordId);
+            else location.hash = "/export/" + quizRecordId;
+          }}
+        >下一步:导出</Button>
       </div> : <>
       <PageHeader
         step={7}
@@ -759,7 +820,7 @@ export function ReviewPage({ publicView = false, onFill }: { publicView?: boolea
           action={
             <Button
               variant="secondary"
-              disabled={!consentId || Boolean(activeId)}
+              disabled={!isAuthorized || Boolean(activeId)}
               onClick={() =>
                 void api
                   .fillMissing(quizRecordId, consentId ?? "")
@@ -814,7 +875,15 @@ export function ReviewPage({ publicView = false, onFill }: { publicView?: boolea
             tabIndex={publicView ? -1 : undefined} aria-current={publicView && current?.id === question.id ? "true" : undefined}
             onFocus={() => setFocused(question.id)} onClick={() => setFocused(question.id)}
             className={publicView ? "question" : "reveal"} style={{ ["--i" as string]: Math.min(index, 8) }}>
-            <QuestionCard publicView={publicView} activeId={activeId} regenerate={regenerate} question={question} frozenPoints={quiz?.frozen_points ?? []} />
+            <QuestionCard
+              publicView={publicView}
+              activeId={activeId}
+              regenerate={regenerate}
+              question={question}
+              frozenPoints={quiz?.frozen_points ?? []}
+              authorized={isAuthorized}
+              onDirtyChange={handleDirtyChange}
+            />
           </li>
         ))}
       </ul>

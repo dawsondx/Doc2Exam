@@ -182,6 +182,7 @@ export interface QuizRecordDto {
   seed: number;
   created_at: string | null;
   updated_at: string | null;
+  document_ids?: string[];
   documents?: string[];
   questions?: QuestionDto[];
   progress?: {

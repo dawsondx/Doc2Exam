@@ -5,19 +5,22 @@ import {
   Paragraph,
   TextRun,
   UnderlineType,
+  type IRunOptions,
 } from "docx";
 import type { QuestionDto, QuizRecordDto } from "../types/api";
 import { EngineError } from "./model";
+import { sanitizeXmlText } from "./text";
 
 const BLANK = "____";
 const UNDERLINE_SPACES = " ".repeat(10);
 const LETTERS = "ABCD";
 const SENTINEL_RE = /SENTINEL-[A-Za-z0-9_-]+/g;
 
-const SECTION_TITLES: { type: QuestionDto["question_type"]; title: string }[] = [
-  { type: "single_choice", title: "一、单选题" },
-  { type: "true_false", title: "二、判断题" },
-  { type: "fill_blank", title: "三、填空题" },
+const SECTION_NUMBERS = ["一", "二", "三"] as const;
+const SECTION_TYPES: { type: QuestionDto["question_type"]; label: string }[] = [
+  { type: "single_choice", label: "单选题" },
+  { type: "true_false", label: "判断题" },
+  { type: "fill_blank", label: "填空题" },
 ];
 
 export interface BuildExportOptions {
@@ -102,14 +105,42 @@ export function verifyStudentExport(
   }
 }
 
+function cleanLineText(value: string): string {
+  return sanitizeXmlText(value).replace(/\r\n?/g, "\n");
+}
+
+function multilineRuns(
+  value: string,
+  options: Omit<IRunOptions, "text" | "break"> = {},
+): TextRun[] {
+  const lines = cleanLineText(value).split("\n");
+  return lines.map((line, index) =>
+    new TextRun({
+      ...options,
+      text: line,
+      ...(index > 0 ? { break: 1 } : {}),
+    }),
+  );
+}
+
 function stemRuns(stem: string, fillBlank = false, size = 21): TextRun[] {
-  if (!fillBlank || !stem.includes(BLANK)) {
-    return [new TextRun({ text: stem, size })];
+  const cleaned = cleanLineText(stem);
+  if (!fillBlank || !cleaned.includes(BLANK)) {
+    return multilineRuns(cleaned, { size });
   }
-  const parts = stem.split(BLANK);
+  const parts = cleaned.split(BLANK);
   const runs: TextRun[] = [];
   parts.forEach((part, index) => {
-    if (part) runs.push(new TextRun({ text: part, size }));
+    if (part) {
+      const subLines = part.split("\n");
+      subLines.forEach((line, lineIndex) => {
+        if (lineIndex === 0) {
+          if (line) runs.push(new TextRun({ text: line, size }));
+        } else {
+          runs.push(new TextRun({ text: line, size, break: 1 }));
+        }
+      });
+    }
     if (index < parts.length - 1) {
       runs.push(
         new TextRun({
@@ -142,7 +173,7 @@ export function buildExportPreview(
   options?: BuildExportOptions,
 ): ExportPreview {
   const answer = kind === "answer";
-  const title = resolveExportTitle(kind, options?.title ?? quiz.title ?? undefined);
+  const title = cleanLineText(resolveExportTitle(kind, options?.title ?? quiz.title ?? undefined));
   const questions = [...(quiz.questions ?? [])].sort((a, b) => a.slot_number - b.slot_number);
   const date = new Date();
   const dateText = `${date.getFullYear()}年${String(date.getMonth() + 1).padStart(2, "0")}月${String(
@@ -151,29 +182,31 @@ export function buildExportPreview(
 
   const lines: ExportLine[] = [
     { role: "header", text: title },
-    { role: "header", text: `来源：${(quiz.documents ?? []).join("、") || "上传文档"} · ${dateText}` },
+    { role: "header", text: cleanLineText(`来源：${(quiz.documents ?? []).join("、") || "上传文档"} · ${dateText}`) },
     { role: "header", text: "姓名：____________　　部门：____________　　得分：________" },
   ];
 
   let number = 0;
-  for (const section of SECTION_TITLES) {
+  let sectionIndex = 0;
+  for (const section of SECTION_TYPES) {
     const items = questions.filter((question) => question.question_type === section.type && question.stem);
     if (!items.length) continue;
-    lines.push({ role: "section", text: section.title });
+    lines.push({ role: "section", text: `${SECTION_NUMBERS[sectionIndex]}、${section.label}` });
+    sectionIndex += 1;
     for (const question of items) {
       number += 1;
-      lines.push({ role: "stem", fillBlank: question.question_type === "fill_blank", text: `${number}. ${question.stem ?? ""}` });
+      lines.push({ role: "stem", fillBlank: question.question_type === "fill_blank", text: cleanLineText(`${number}. ${question.stem ?? ""}`) });
       if (question.question_type === "single_choice") {
         for (const [index, option] of (question.options ?? []).entries()) {
-          lines.push({ role: "option", text: `${LETTERS[index]}. ${option}` });
+          lines.push({ role: "option", text: cleanLineText(`${LETTERS[index]}. ${option}`) });
         }
       }
       if (answer) {
-        lines.push({ role: "answer_meta", text: `答案：${answerLine(question)}` });
-        lines.push({ role: "answer_meta", text: `解析：${question.explanation ?? ""}` });
+        lines.push({ role: "answer_meta", text: cleanLineText(`答案：${answerLine(question)}`) });
+        lines.push({ role: "answer_meta", text: cleanLineText(`解析：${question.explanation ?? ""}`) });
         const locator = [question.source?.document_name, question.source?.locator_label].filter(Boolean).join(" · ");
-        lines.push({ role: "answer_meta", text: `出处：${locator}` });
-        lines.push({ role: "answer_meta", text: `原文：${question.source?.block_text ?? ""}` });
+        lines.push({ role: "answer_meta", text: cleanLineText(`出处：${locator}`) });
+        lines.push({ role: "answer_meta", text: cleanLineText(`原文：${question.source?.block_text ?? ""}`) });
       }
     }
   }
@@ -199,31 +232,47 @@ export async function buildExportBlob(
       return new Paragraph({
         alignment: AlignmentType.CENTER,
         spacing: { after: [120, 60, 320][index] },
-        children: [new TextRun({ text, bold: index === 0, size: [44, 20, 21][index],
-          color: index === 1 ? "666666" : undefined })],
+        children: multilineRuns(text, {
+          bold: index === 0,
+          size: [44, 20, 21][index],
+          color: index === 1 ? "666666" : undefined,
+        }),
       });
     }
     if (role === "section") {
-      return new Paragraph({ keepNext: true, spacing: { before: 240, after: 120 },
-        children: [new TextRun({ text, bold: true, size: 28 })] });
+      return new Paragraph({
+        keepNext: true,
+        spacing: { before: 240, after: 120 },
+        children: multilineRuns(text, { bold: true, size: 28 }),
+      });
     }
     if (role === "stem") {
       const split = text.indexOf(" ") + 1;
-      return new Paragraph({ spacing: { before: 80, after: 40 },
-        children: [new TextRun({ text: text.slice(0, split), bold: true, size: 21 }),
-          ...stemRuns(text.slice(split), fillBlank)] });
+      return new Paragraph({
+        spacing: { before: 80, after: 40 },
+        children: [
+          new TextRun({ text: cleanLineText(text.slice(0, split)), bold: true, size: 21 }),
+          ...stemRuns(text.slice(split), fillBlank),
+        ],
+      });
     }
     if (role === "option") {
-      return new Paragraph({ indent: { left: 480 }, spacing: { after: 20 },
-        children: [new TextRun({ text, size: 21 })] });
+      return new Paragraph({
+        indent: { left: 480 },
+        spacing: { after: 20 },
+        children: multilineRuns(text, { size: 21 }),
+      });
     }
     const source = text.startsWith("原文：");
     return new Paragraph({
       indent: { left: 240 },
       spacing: { before: text.startsWith("答案：") ? 40 : 0, after: source ? 80 : 20 },
       children: [
-        new TextRun({ text: text.slice(0, 3), bold: true, size: 21 }),
-        new TextRun({ text: text.slice(3), size: source ? 20 : 21, color: source ? "555555" : undefined }),
+        new TextRun({ text: cleanLineText(text.slice(0, 3)), bold: true, size: 21 }),
+        ...multilineRuns(text.slice(3), {
+          size: source ? 20 : 21,
+          color: source ? "555555" : undefined,
+        }),
       ],
     });
   });

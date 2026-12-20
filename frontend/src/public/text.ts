@@ -8,6 +8,38 @@ const SENTENCE_END = "。！？；!?;.";
 
 const CJK_RE = /[\u1100-\u11ff\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uffef\u3000-\u303f]/;
 
+/** 清洗 XML 1.0 非法控制字符与孤立 UTF-16 代理项，保证解析文本与 Word XML 合法。 */
+export function sanitizeXmlText(value: string): string {
+  if (!value) return "";
+  let out = "";
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (
+      code <= 0x08 ||
+      code === 0x0b ||
+      code === 0x0c ||
+      (code >= 0x0e && code <= 0x1f) ||
+      code === 0xfffe ||
+      code === 0xffff
+    ) {
+      continue;
+    }
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += value[i] + value[i + 1];
+        i += 1;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      continue;
+    }
+    out += value[i];
+  }
+  return out;
+}
+
 export function normalizeText(value: string): string {
   return value.normalize("NFKC").replace(/\s+/g, "").trim();
 }
@@ -60,7 +92,8 @@ function makeBlock(documentId: string, text: string, locatorKind: string, label:
 }
 
 export function splitPdfPage(documentId: string, pageText: string, pageNumber: number): SourceBlock[] {
-  const paragraphs = pageText
+  const cleanPage = sanitizeXmlText(pageText);
+  const paragraphs = cleanPage
     .split(/\n[ \t]*\n/)
     .map((p) => p.replace(/\s*\n\s*/g, " ").trim())
     .filter(Boolean);
@@ -108,7 +141,9 @@ export function splitDocxItem(
   locatorKind: string,
   label: string,
 ): SourceBlock[] {
-  const pieces = preSplit(text);
+  const clean = sanitizeXmlText(text);
+  if (!clean.trim()) return [];
+  const pieces = preSplit(clean);
   return pieces.map((piece, index) =>
     makeBlock(
       documentId,

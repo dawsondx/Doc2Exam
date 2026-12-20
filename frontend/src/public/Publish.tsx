@@ -17,6 +17,9 @@ export function Publish({ quiz, refreshList }: { quiz: QuizRecordDto; refreshLis
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => {
+    setTitle(quiz.title ?? "");
+  }, [quiz.id, quiz.title]);
+  useEffect(() => {
     let alive = true;
     void api.listExports(quiz.id).then(result => { if (alive) setBatches(result.items); })
       .catch(e => setError(problem(e)));

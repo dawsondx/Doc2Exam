@@ -249,9 +249,19 @@ function writeProbeRecord(record: ProbeRecord | null) {
   writeStorage(true, PROBE_KEY, record ? JSON.stringify(record) : null);
 }
 
+function normalizedBaseForComparison(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  try {
+    return normalizeBaseUrl(trimmed);
+  } catch {
+    return trimmed.replace(/\/+$/, "").toLowerCase();
+  }
+}
+
 export function byokFingerprint(settings = getByokSettings()): string {
-  const host = baseHost(settings.base_url).toLowerCase() || "unconfigured";
-  return `byok:${settings.protocol}:${host}:${settings.model.trim() || "no-model"}`;
+  const base = normalizedBaseForComparison(settings.base_url) || "unconfigured";
+  return `byok:${settings.protocol}:${base}:${settings.model.trim() || "no-model"}`;
 }
 
 function probeFor(fingerprint: string): ProbeRecord | null {
@@ -293,7 +303,7 @@ export function getByokSummary(): PublicAiSummary {
   };
 }
 
-function normalizeBaseUrl(raw: string): string {
+export function normalizeBaseUrl(raw: string): string {
   const value = raw.trim();
   if (!value) {
     throw new EngineError(400, "BASE_URL_REQUIRED", "请填写 API 地址。", "参考服务商文档填写 base_url");
@@ -313,7 +323,16 @@ function normalizeBaseUrl(raw: string): string {
       "检查服务商文档中的 base_url",
     );
   }
-  return url.toString().replace(/\/+$/, "");
+  if (url.search || url.hash || value.includes("?") || value.includes("#")) {
+    throw new EngineError(
+      400,
+      "INVALID_BASE_URL",
+      "API 地址不能包含查询参数（?）或锚点（#）。",
+      "移除地址中的查询参数或锚点后重试",
+    );
+  }
+  const pathname = url.pathname.replace(/\/+$/, "");
+  return `${url.origin}${pathname}`;
 }
 
 export function saveByokConfig(input: ByokInput): ByokStatus {
@@ -324,8 +343,8 @@ export function saveByokConfig(input: ByokInput): ByokStatus {
     throw new EngineError(400, "MODEL_REQUIRED", "请填写模型名称。", "参考服务商文档填写模型 ID");
   }
   const previous = getByokSettings();
-  const sameEndpoint =
-    protocol === previous.protocol && baseHost(base_url) === baseHost(previous.base_url);
+  const previousBase = normalizedBaseForComparison(previous.base_url);
+  const sameEndpoint = protocol === previous.protocol && base_url === previousBase;
   const api_key = input.api_key.trim() || (sameEndpoint ? getKey(previous) : "");
   if (!api_key) {
     throw new EngineError(400, "API_KEY_REQUIRED", "请填写你的 API Key。", "Key 只保存在浏览器中");
@@ -404,12 +423,75 @@ function isTimeout(error: unknown): boolean {
   );
 }
 
-async function request(url: string, init: RequestInit, timeoutMs: number): Promise<RawResponse> {
+export function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new EngineError(409, "CANCELLED", "任务已取消。"));
+  }
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new EngineError(409, "CANCELLED", "任务已取消。"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function combineRequestSignals(timeoutMs: number, signal?: AbortSignal) {
+  const controller = new AbortController();
+  let timedOut = false;
+  let externallyAborted = false;
+  const onExternalAbort = () => {
+    externallyAborted = true;
+    clearTimeout(timer);
+    controller.abort();
+  };
+  const timer = setTimeout(() => {
+    timedOut = true;
+    signal?.removeEventListener("abort", onExternalAbort);
+    controller.abort();
+  }, timeoutMs);
+  if (signal) {
+    if (signal.aborted) {
+      onExternalAbort();
+    } else {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+  return {
+    signal: controller.signal,
+    isTimedOut: () => timedOut,
+    isExternallyAborted: () => externallyAborted || Boolean(signal?.aborted),
+    cleanup: () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onExternalAbort);
+    },
+  };
+}
+
+async function request(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<RawResponse> {
+  if (signal?.aborted) {
+    throw new EngineError(409, "CANCELLED", "任务已取消。");
+  }
+  const combined = combineRequestSignals(timeoutMs, signal);
   let response: Response;
   try {
-    response = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+    response = await fetch(url, { ...init, signal: combined.signal });
   } catch (error) {
-    if (isTimeout(error)) {
+    combined.cleanup();
+    if (combined.isExternallyAborted()) {
+      throw new EngineError(409, "CANCELLED", "任务已取消。");
+    }
+    if (combined.isTimedOut() || isTimeout(error)) {
       throw new EngineError(
         504,
         "AI_TIMEOUT",
@@ -427,8 +509,21 @@ async function request(url: string, init: RequestInit, timeoutMs: number): Promi
   let text: string;
   try {
     text = await response.text();
-  } catch {
+  } catch (error) {
+    if (combined.isExternallyAborted()) {
+      throw new EngineError(409, "CANCELLED", "任务已取消。");
+    }
+    if (combined.isTimedOut() || isTimeout(error)) {
+      throw new EngineError(
+        504,
+        "AI_TIMEOUT",
+        "AI 服务响应超时。",
+        "稍后重试，或减少文档范围",
+      );
+    }
     text = "";
+  } finally {
+    combined.cleanup();
   }
   let body: unknown = null;
   if (text) {
@@ -462,10 +557,13 @@ function providerMessage(body: unknown, fallback: string): string {
   return fallback;
 }
 
-function redact(value: string, key: string): string {
-  const trimmed = value.trim().slice(0, 240);
-  if (!key || key.length < 6) return trimmed;
-  return trimmed.split(key).join("[已隐藏]");
+export function redact(value: string, key: string): string {
+  let cleaned = value.trim();
+  if (key && key.length >= 6) {
+    cleaned = cleaned.split(key).join("[已隐藏]");
+  }
+  cleaned = cleaned.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [已隐藏]");
+  return cleaned.slice(0, 240);
 }
 
 function httpError(
@@ -475,7 +573,7 @@ function httpError(
   key: string,
   retryAfterMs?: number,
 ): EngineError {
-  const detail = redact(providerMessage(body, text.slice(0, 240)), key);
+  const detail = redact(providerMessage(body, text), key);
   if (status === 401 || status === 403) {
     return new EngineError(
       401,
@@ -558,6 +656,7 @@ async function callOpenAi(
   key: string,
   built: BuiltPrompt,
   beforeSend?: () => void,
+  signal?: AbortSignal,
 ): Promise<ProviderResult> {
   const url = chatUrl(settings.base_url);
   let maxField: "max_tokens" | "max_completion_tokens" = "max_tokens";
@@ -587,6 +686,7 @@ async function callOpenAi(
         body: JSON.stringify(payload),
       },
       built.kind === "probe" ? 30_000 : 150_000,
+      signal,
     );
     if (response.ok) {
       const body = response.body as {
@@ -625,6 +725,7 @@ async function callAnthropic(
   settings: ByokSettings,
   key: string,
   built: BuiltPrompt,
+  signal?: AbortSignal,
 ): Promise<ProviderResult> {
   const response = await request(
     messagesUrl(settings.base_url),
@@ -645,6 +746,7 @@ async function callAnthropic(
       }),
     },
     built.kind === "probe" ? 30_000 : 150_000,
+    signal,
   );
   if (!response.ok) throw httpError(response.status, response.body, response.text, key, response.retryAfterMs);
   const body = response.body as {
@@ -668,6 +770,7 @@ async function callGemini(
   settings: ByokSettings,
   key: string,
   built: BuiltPrompt,
+  signal?: AbortSignal,
 ): Promise<ProviderResult> {
   const generationConfig: Record<string, unknown> = {
     temperature: built.kind === "probe" ? 0 : 0.3,
@@ -689,6 +792,7 @@ async function callGemini(
       }),
     },
     built.kind === "probe" ? 30_000 : 150_000,
+    signal,
   );
   if (!response.ok) throw httpError(response.status, response.body, response.text, key, response.retryAfterMs);
   const body = response.body as {
@@ -738,13 +842,17 @@ async function requestProvider(
   key: string,
   built: BuiltPrompt,
   beforeSend?: () => void,
+  signal?: AbortSignal,
 ): Promise<ProviderResult> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (signal?.aborted) {
+      throw new EngineError(409, "CANCELLED", "任务已取消。");
+    }
     try {
       beforeSend?.();
-      if (settings.protocol === "anthropic") return await callAnthropic(settings, key, built);
-      if (settings.protocol === "gemini") return await callGemini(settings, key, built);
-      return await callOpenAi(settings, key, built, beforeSend);
+      if (settings.protocol === "anthropic") return await callAnthropic(settings, key, built, signal);
+      if (settings.protocol === "gemini") return await callGemini(settings, key, built, signal);
+      return await callOpenAi(settings, key, built, beforeSend, signal);
     } catch (error) {
       const retryable = error instanceof EngineError && RETRYABLE_AI_CODES.has(error.code);
       // 出题由并发池统一退避，避免两层重试相乘或取消后仍发起请求。
@@ -753,14 +861,19 @@ async function requestProvider(
         attempt,
         error instanceof EngineError ? error.retryAfterMs : undefined,
       );
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      await sleepWithSignal(waitMs, signal);
     }
   }
   throw new EngineError(502, "AI_UPSTREAM_FAILED", "AI 请求失败。", "稍后重试");
 }
 
-export async function callAi(task: AiTask, beforeSend?: () => void): Promise<unknown> {
+export async function callAi(
+  task: AiTask,
+  beforeSend?: () => void,
+  signal?: AbortSignal,
+): Promise<unknown> {
   if (isPublicMockAi) {
+    if (signal?.aborted) throw new EngineError(409, "CANCELLED", "任务已取消。");
     buildPrompt(task);
     return runMockAi(task);
   }
@@ -788,7 +901,7 @@ export async function callAi(task: AiTask, beforeSend?: () => void): Promise<unk
   const built = buildPrompt(task);
   let result: ProviderResult;
   try {
-    result = await requestProvider(settings, key, built, beforeSend);
+    result = await requestProvider(settings, key, built, beforeSend, signal);
   } catch (error) {
     if (task.kind === "probe") {
       recordProbe(fingerprint, error instanceof EngineError ? error.message : "测试失败");

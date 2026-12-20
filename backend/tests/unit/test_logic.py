@@ -190,12 +190,30 @@ def test_validate_true_false_target_mismatch():
 
 
 def test_validate_true_false_question_stem_rejected():
-    report = validator.validate_true_false(
-        stem="机电保障部接报后应在多长时间内上报?", answer="正确",
-        target_answer=True, explanation="解析内容足够长。",
-        point_content="30分钟", block_text="30分钟",
+    for ending in ("?", "？"):
+        report = validator.validate_true_false(
+            stem=f"机电保障部接报后应在多长时间内上报{ending}", answer="正确",
+            target_answer=True, explanation="解析内容足够长。",
+            point_content="30分钟", block_text="30分钟",
+        )
+        assert not report.passed
+        assert any(i["code"] == "STEM_NOT_STATEMENT" for i in report.blocking)
+
+
+def test_validate_single_choice_length_imbalance_is_warning():
+    report = validator.validate_single_choice(
+        stem="根据规定,接报后负责初步核实并上报的是哪个部门?",
+        options=["甲", "乙", "丙", "应当由机电保障部在接报后立即核实并上报"],
+        answer_content="乙",
+        explanation="解析内容足够长,说明各选项差异。",
+        point_content="机电保障部",
+        block_text="机电保障部接报后核实上报",
     )
-    assert not report.passed
+    assert report.passed, report.all_issues()
+    assert any(
+        i["code"] == "OPTIONS_LENGTH_IMBALANCE" and i["severity"] == "warning"
+        for i in report.warnings
+    )
 
 
 def test_validate_fill_blank_rules():

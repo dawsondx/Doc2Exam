@@ -95,7 +95,10 @@ export function PublicProfilePage({ close }: { close?: () => void }) {
   const { push } = useToast();
   const [status, setStatus] = useState<ByokStatus>(() => getByokStatus());
   const [form, setForm] = useState<ByokForm>(() => formFrom(getByokSettings()));
-  const [editing, setEditing] = useState(() => !getByokStatus().ready);
+  const [editing, setEditing] = useState(() => {
+    const current = getByokStatus();
+    return !current.ready || Boolean(current.probe_error);
+  });
   const [saving, setSaving] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -206,7 +209,8 @@ export function PublicProfilePage({ close }: { close?: () => void }) {
   }
 
   const preset = PROVIDER_PRESETS.find((item) => item.id === form.preset) ?? PROVIDER_PRESETS[0];
-  const showForm = !status.mock && (!status.ready || editing);
+  const hasProbeError = Boolean(status.probe_error);
+  const showForm = !status.mock && (!status.ready || editing || hasProbeError);
   const ready = status.ready;
   const testLabel = status.probe_error
     ? "上次测试失败"
@@ -252,7 +256,7 @@ export function PublicProfilePage({ close }: { close?: () => void }) {
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {ready && !editing && !status.mock && (
+            {ready && !showForm && !status.mock && (
               <Button variant="secondary" onClick={() => setEditing(true)}>
                 <Icon name="sliders" size={15} />
                 修改配置
@@ -392,7 +396,7 @@ export function PublicProfilePage({ close }: { close?: () => void }) {
               <Icon name="activity" size={15} />
               保存并测试连接
             </Button>
-            {editing && status.ready && (
+            {editing && status.ready && !hasProbeError && (
               <Button variant="ghost" onClick={cancelEdit}>取消</Button>
             )}
             <span className="text-[11px] text-[var(--color-muted)]">
@@ -402,7 +406,7 @@ export function PublicProfilePage({ close }: { close?: () => void }) {
         </Card>
       )}
 
-      {ready && !editing && !consentId && (
+      {ready && !showForm && !consentId && (
         <Card className="reveal relative overflow-hidden border-[var(--color-rule-strong)]">
           <div className="relative flex items-start gap-4">
             <span className="flex size-11 shrink-0 items-center justify-center border border-[var(--color-rule-strong)] bg-[var(--color-paper-hi)] text-[var(--color-accent)]">
@@ -451,7 +455,7 @@ export function PublicProfilePage({ close }: { close?: () => void }) {
         </div>
       )}
 
-      {consentId && !editing && <Button onClick={close}>返回工作台</Button>}
+      {consentId && !showForm && !hasProbeError && <Button onClick={close}>返回工作台</Button>}
     </section>
   );
 }

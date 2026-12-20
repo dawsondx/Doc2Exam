@@ -95,7 +95,8 @@ def validate_single_choice(
     if lengths[-1] > max(1, int(lengths[0] * 1.8)) and lengths[-1] - lengths[0] > 4:
         if lengths[0] > 0 and lengths[-1] / lengths[0] > 1.8:
             report.issue("OPTIONS_LENGTH_IMBALANCE",
-                         "最长与最短选项字符数之比超过 1.8。")
+                         "最长与最短选项字符数之比超过 1.8,请人工确认是否存在长度暗示。",
+                         severity="warning")
     matches = [i for i, o in enumerate(opts) if normalize(o) == normalize(answer_content)]
     if len(matches) != 1:
         report.issue("ANSWER_NOT_UNIQUE",
@@ -126,7 +127,7 @@ def validate_true_false(
     if stem:
         if any(h in stem for h in FORBIDDEN_STEM_HINTS):
             report.issue("STEM_NOT_STATEMENT", "判断题题干必须是陈述句。")
-        if stem.strip().endswith("?") or stem.strip().endswith("?"):
+        if stem.strip().endswith("?") or stem.strip().endswith("？"):
             report.issue("STEM_NOT_STATEMENT", "判断题题干必须是陈述句。")
     if answer == "错误" and explanation and len(explanation.strip()) < 5:
         report.issue("EXPLANATION_INVALID", "错误题解析必须给出正确表述。")

@@ -147,13 +147,10 @@ def edit_question(question_id: str, body: dict[str, Any]) -> dict[str, Any]:
                 question.answer = _letter_for(ordered, answer_content)
         elif qtype == "true_false":
             answer = body.get("answer", question.answer)
-            plan = allocation.build_slots(quiz.question_config, quiz.seed)
-            slot_plan = next(
-                (p for p in plan if p.slot_number == question.slot_number), None
-            )
+            # 人工编辑判断题不再受生成期随机种子 target_answer 锁定（规格 v2.0 B.6）
             report = validator.validate_true_false(
                 stem=stem, answer=answer,
-                target_answer=slot_plan.target_answer if slot_plan else None,
+                target_answer=None,
                 explanation=explanation,
                 point_content=point.content if point else "",
                 block_text=_block_text(session, point),
@@ -456,7 +453,7 @@ def fill_missing(quiz_record_id: str, consent_id: str) -> dict[str, str]:
         )
         missing = [
             q for q in questions
-            if q.validation_state != "passed" or not q.stem
+            if q.validation_state != "passed" or not q.stem or q.review_state == "rejected"
         ]
         if not missing:
             raise ApiError(409, "NO_MISSING_SLOTS", "当前没有缺失槽位。",

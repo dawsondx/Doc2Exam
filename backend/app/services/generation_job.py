@@ -305,7 +305,15 @@ async def run(job_id: str) -> None:
         session.commit()
 
         question_ids = [q.id for q in questions]
-        used_points = {q.knowledge_point_id for q in questions if q.knowledge_point_id}
+        slot_pinned = {
+            q.slot_number: q.knowledge_point_id
+            for q in questions
+            if q.knowledge_point_id
+            and q.validation_state == "passed"
+            and bool(q.stem)
+            and q.review_state != "rejected"
+        }
+        used_points = set(slot_pinned.values())
         quiz_id = quiz.id
         quiz_config = dict(quiz.question_config)
         profile_id = profile.id
@@ -313,29 +321,20 @@ async def run(job_id: str) -> None:
     finally:
         session.close()
 
-    # 重新运行全局匹配(与创建时同 seed,确定一致)
+    # 重新运行全局匹配(与创建时同 seed,确定一致；保留已通过且未驳回槽位的考点)
     slots = allocation.build_slots(quiz_config, seed)
     candidates: dict[int, list[str]] = {}
     for slot in slots:
-        candidates[slot.slot_number] = [
-            fp_kid
-            for fp_kid in points_by_id
-            if slot.question_type in (points_by_id[fp_kid].eligible_types or [])
-            and fp_kid not in used_points
-        ]
-    session = get_session_factory()()
-    try:
-        for q in (
-            session.query(Question)
-            .filter(Question.quiz_record_id == quiz_id)
-            .all()
-        ):
-            if q.knowledge_point_id:
-                candidates.setdefault(q.slot_number, [])
-                if q.knowledge_point_id not in candidates[q.slot_number]:
-                    candidates[q.slot_number].append(q.knowledge_point_id)
-    finally:
-        session.close()
+        pinned = slot_pinned.get(slot.slot_number)
+        if pinned:
+            candidates[slot.slot_number] = [pinned]
+        else:
+            candidates[slot.slot_number] = [
+                fp_kid
+                for fp_kid in points_by_id
+                if slot.question_type in (points_by_id[fp_kid].eligible_types or [])
+                and fp_kid not in used_points
+            ]
     match = allocation.bipartite_match(
         [s.slot_number for s in slots], candidates, seed
     ) or {}
@@ -472,7 +471,7 @@ async def _generate_question(
         if job is None or question is None or quiz is None:
             return False
 
-        if question.validation_state == "passed":
+        if question.validation_state == "passed" and question.review_state != "rejected":
             return True
 
         runner.check_cancelled(job_id)

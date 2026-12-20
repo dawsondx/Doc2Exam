@@ -19,7 +19,7 @@ export function readRoute() {
 }
 
 export function describeRange(range?: BlockRange) {
-  if (!range) return "";
+  if (!range || range.from <= 0 || range.to < range.from) return "";
   return " · 第 " + (range.from === range.to ? range.from : range.from + "–" + range.to) + " 块";
 }
 
@@ -27,15 +27,17 @@ export interface Selection { ids: string[]; ranges?: BlockRanges; config: Questi
 export interface Draft extends Selection { saved?: Selection; older?: Selection }
 export const blank: Draft = { ids: [], config: DEFAULT_CONFIG, manual: false };
 
-function rangeOf(draft: Selection, id: string, documents: DocumentDto[]) {
-  return draft.ranges?.[id] ?? { from: 1, to: documents.find(d => d.id === id)?.block_count ?? 0 };
+function rangeOf(draft: Selection, id: string, documents: DocumentDto[]): BlockRange | undefined {
+  if (draft.ranges?.[id]) return draft.ranges[id];
+  const count = documents.find(d => d.id === id)?.block_count ?? 0;
+  return count > 0 ? { from: 1, to: count } : undefined;
 }
 
 export function sameDraft(a: Selection, b: Selection, documents: DocumentDto[]) {
   return a.manual === b.manual && types.every(t => a.config[t] === b.config[t]) &&
     a.ids.length === b.ids.length && a.ids.every((id, i) => {
       const x = rangeOf(a, id, documents), y = rangeOf(b, id, documents);
-      return id === b.ids[i] && x.from === y.from && x.to === y.to;
+      return id === b.ids[i] && x?.from === y?.from && x?.to === y?.to;
     });
 }
 

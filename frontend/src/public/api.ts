@@ -143,7 +143,7 @@ async function handle(url: URL, method: string, init: RequestInit): Promise<Resp
     if (method === "GET") return json(await engine.listExports(quizExports[1]));
     if (method === "POST") {
       const title = typeof body.title === "string" ? body.title : undefined;
-      return json(await engine.createExports(quizExports[1], title ? { title } : undefined));
+      return json(await engine.createExports(quizExports[1], title !== undefined ? { title } : undefined));
     }
   }
   const bulkReview = path.match(/^\/api\/quiz-records\/([^/]+)\/reviews\/bulk$/);

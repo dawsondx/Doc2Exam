@@ -2,7 +2,29 @@ import * as pdfjs from "pdfjs-dist";
 import pdfWorkerSource from "pdfjs-dist/build/pdf.worker.min.mjs?raw";
 import mammoth from "mammoth";
 import { EngineError, PUBLIC_LIMITS, type SourceBlock } from "./model";
-import { splitDocxItem, splitPdfPage } from "./text";
+import { sanitizeXmlText, splitDocxItem, splitPdfPage } from "./text";
+
+const PDF_IMAGE_OPS = new Set<number>(
+  [
+    pdfjs.OPS?.paintImageXObject,
+    pdfjs.OPS?.paintInlineImageXObject,
+    pdfjs.OPS?.paintImageMaskXObject,
+    pdfjs.OPS?.paintImageXObjectRepeat,
+    pdfjs.OPS?.paintInlineImageXObjectGroup,
+    pdfjs.OPS?.paintImageMaskXObjectRepeat,
+    pdfjs.OPS?.paintImageMaskXObjectGroup,
+    (pdfjs.OPS as Record<string, number> | undefined)?.paintJpegXObject,
+  ].filter((op): op is number => typeof op === "number"),
+);
+
+async function pdfPageHasImage(page: pdfjs.PDFPageProxy): Promise<boolean> {
+  try {
+    const opList = await page.getOperatorList();
+    return opList.fnArray.some((fn) => PDF_IMAGE_OPS.has(fn));
+  } catch {
+    return false;
+  }
+}
 
 export interface ParseResult {
   blocks: SourceBlock[];
@@ -51,6 +73,7 @@ async function extractPdf(documentId: string, buffer: ArrayBuffer): Promise<Pars
     const pageLimit = Math.min(totalPages, PUBLIC_LIMITS.maxPdfPages);
     const blocks: SourceBlock[] = [];
     let lowTextPages = 0;
+    let lowTextWithImage = 0;
     let pagesRead = 0;
 
     for (let pageNumber = 1; pageNumber <= pageLimit; pageNumber += 1) {
@@ -69,24 +92,27 @@ async function extractPdf(documentId: string, buffer: ArrayBuffer): Promise<Pars
         }
       }
       if (line) lines.push(line);
-      const pageText = lines.join("\n").replaceAll("\u0000", "");
+      const pageText = sanitizeXmlText(lines.join("\n"));
       const printable = pageText.replace(/\s/g, "").length;
-      if (printable < 20) lowTextPages += 1;
+      if (printable < 20) {
+        lowTextPages += 1;
+        if (await pdfPageHasImage(page)) lowTextWithImage += 1;
+      }
       blocks.push(...splitPdfPage(documentId, pageText, pageNumber));
       if (blocks.reduce((sum, block) => sum + block.text.length, 0) >= PUBLIC_LIMITS.maxDocumentChars) break;
     }
 
     const capped = capBlocks(blocks);
-    if (!capped.blocks.length) {
-      throw new EngineError(422, "DOCUMENT_NO_TEXT", "PDF 没有可提取的文字，请先完成 OCR 或更换文件。");
-    }
-    if (totalPages > 0 && lowTextPages / pageLimit >= 0.8) {
+    if (pagesRead > 0 && lowTextPages / pagesRead >= 0.8 && lowTextWithImage >= 1) {
       throw new EngineError(
         422,
         "SCANNED_PDF_UNSUPPORTED",
         "疑似扫描件，请先用可信工具完成 OCR 后再上传。",
         "先用受信任工具完成 OCR 后再上传",
       );
+    }
+    if (!capped.blocks.length) {
+      throw new EngineError(422, "DOCUMENT_NO_TEXT", "PDF 没有可提取的文字，请先完成 OCR 或更换文件。");
     }
 
     return {
@@ -135,7 +161,7 @@ async function extractDocx(documentId: string, buffer: ArrayBuffer): Promise<Par
   let paragraphIndex = 0;
   let tableIndex = 0;
 
-  const textOf = (element: Element) => (element.textContent ?? "").replace(/\s+/g, " ").trim();
+  const textOf = (element: Element) => sanitizeXmlText(element.textContent ?? "").replace(/\s+/g, " ").trim();
 
   const walk = (parent: Element) => {
     for (const child of Array.from(parent.children)) {
@@ -213,13 +239,18 @@ async function extractDocx(documentId: string, buffer: ArrayBuffer): Promise<Par
   };
 }
 
+export function isSupportedDocumentName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower.endsWith(".pdf") || lower.endsWith(".docx");
+}
+
 export async function parseDocumentFile(documentId: string, file: File): Promise<ParseResult> {
   const name = file.name.toLowerCase();
   if (file.size > PUBLIC_LIMITS.maxFileBytes) {
     throw new EngineError(422, "DOCUMENT_LIMIT_EXCEEDED", "单个文件不能超过 15 MB。", "压缩或拆分文档");
   }
-  if (!name.endsWith(".pdf") && !name.endsWith(".docx")) {
-    throw new EngineError(422, "DOCUMENT_TYPE_UNSUPPORTED", "仅支持 PDF 与 DOCX 文件。", "更换文件");
+  if (!isSupportedDocumentName(name)) {
+    throw new EngineError(422, "UNSUPPORTED_FILE_TYPE", "仅支持 PDF 与 DOCX 文件。", "更换文件");
   }
   const buffer = await file.arrayBuffer();
   return name.endsWith(".pdf")
@@ -228,5 +259,8 @@ export async function parseDocumentFile(documentId: string, file: File): Promise
 }
 
 export function mediaTypeOf(file: File): "pdf" | "docx" {
-  return file.name.toLowerCase().endsWith(".pdf") ? "pdf" : "docx";
+  const name = file.name.toLowerCase();
+  if (name.endsWith(".pdf")) return "pdf";
+  if (name.endsWith(".docx")) return "docx";
+  throw new EngineError(422, "UNSUPPORTED_FILE_TYPE", `「${file.name}」仅支持 PDF 与 DOCX 文件。`, "更换文件");
 }

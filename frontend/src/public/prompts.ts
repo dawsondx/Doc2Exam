@@ -115,16 +115,65 @@ export function buildPrompt(task: AiTask): BuiltPrompt {
 }
 
 export function parseLooseJson(content: string): Record<string, unknown> | null {
-  const trimmed = content.trim().replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
-  const start = trimmed.indexOf("{");
-  const end = trimmed.lastIndexOf("}");
-  if (start < 0 || end <= start) return null;
+  const trimmed = content.trim();
+  if (!trimmed) return null;
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/, "")
+    .trim();
   try {
-    const value = JSON.parse(trimmed.slice(start, end + 1));
-    return value && typeof value === "object" && !Array.isArray(value)
-      ? (value as Record<string, unknown>)
-      : null;
+    const direct = JSON.parse(unfenced) as unknown;
+    if (direct && typeof direct === "object" && !Array.isArray(direct)) {
+      return direct as Record<string, unknown>;
+    }
   } catch {
-    return null;
+    // 回退到平衡大括号扫描器提取首个完整 JSON 对象
   }
+
+  let searchFrom = 0;
+  while (searchFrom < trimmed.length) {
+    const start = trimmed.indexOf("{", searchFrom);
+    if (start < 0) return null;
+    let depth = 0;
+    let inString = false;
+    let escape = false;
+    let foundEnd = -1;
+    for (let i = start; i < trimmed.length; i += 1) {
+      const ch = trimmed[i];
+      if (inString) {
+        if (escape) {
+          escape = false;
+        } else if (ch === "\\") {
+          escape = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === "{") {
+        depth += 1;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          foundEnd = i;
+          break;
+        }
+      }
+    }
+    if (foundEnd > start) {
+      const candidate = trimmed.slice(start, foundEnd + 1);
+      try {
+        const parsed = JSON.parse(candidate) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        // 说明文字中的无效大括号，跳过并尝试下一个 '{'
+      }
+    }
+    searchFrom = start + 1;
+  }
+  return null;
 }

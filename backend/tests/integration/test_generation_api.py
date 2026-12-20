@@ -386,3 +386,118 @@ def test_regenerate_question(client, wait_job):
     detail = client.get(f"/api/quiz-records/{quiz_id}").json()
     assert detail["questions"][0]["validation_state"] == "passed"
     assert detail["questions"][0]["review_state"] == "unreviewed"
+
+
+def test_fill_missing_after_reject(client, wait_job):
+    """驳回题计入缺失槽位，点击继续补题可正常补齐而不报 409（P1-8）。"""
+    document_id, profile_id, consent_id, point_ids = _prepare(client, wait_job)
+    resp = _generate(client, document_id, profile_id, consent_id, point_ids)
+    quiz_id = resp.json()["quiz_record_id"]
+    wait_job(resp.json()["job_id"], expect="completed")
+    questions = client.get(f"/api/quiz-records/{quiz_id}").json()["questions"]
+
+    # 先全部通过，再驳回第 1 题
+    client.post(
+        f"/api/quiz-records/{quiz_id}/reviews/bulk",
+        json={"question_ids": [q["id"] for q in questions]},
+    )
+    first = questions[0]
+    resp = client.post(f"/api/questions/{first['id']}/review", json={"decision": "reject"})
+    assert resp.status_code == 200
+    assert resp.json()["review_state"] == "rejected"
+
+    detail = client.get(f"/api/quiz-records/{quiz_id}").json()
+    assert detail["progress"]["missing"] == 1
+
+    resp = client.post(
+        f"/api/quiz-records/{quiz_id}/fill-missing",
+        json={"consent_id": consent_id},
+        headers={"Idempotency-Key": "fill-rejected-1"},
+    )
+    assert resp.status_code == 202, resp.text
+    wait_job(resp.json()["job_id"], expect="completed")
+
+    after = client.get(f"/api/quiz-records/{quiz_id}").json()
+    rebuilt = after["questions"][0]
+    assert rebuilt["validation_state"] == "passed"
+    assert rebuilt["review_state"] == "unreviewed"
+    assert rebuilt["attempt_count"] >= first["attempt_count"] + 1
+    assert all(q["review_state"] == "approved" for q in after["questions"][1:])
+
+
+def test_manual_edit_true_false_flips_answer(client, wait_job):
+    """人工编辑判断题可自由改判正误，不受生成期随机种子死锁（P2-9）。"""
+    document_id, profile_id, consent_id, point_ids = _prepare(client, wait_job)
+    resp = _generate(
+        client, document_id, profile_id, consent_id, point_ids,
+        config={"single_choice": 0, "true_false": 2, "fill_blank": 0},
+    )
+    quiz_id = resp.json()["quiz_record_id"]
+    wait_job(resp.json()["job_id"], expect="completed")
+    tf = client.get(f"/api/quiz-records/{quiz_id}").json()["questions"][0]
+    flipped = "错误" if tf["answer"] == "正确" else "正确"
+
+    resp = client.patch(
+        f"/api/questions/{tf['id']}",
+        json={
+            "stem": "机电保障部接报后应当按规定时限完成初步核实并上报。",
+            "answer": flipped,
+            "explanation": "人工复核后根据制度条款调整正误判定并补充说明。",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["answer"] == flipped
+    assert body["validation_state"] == "passed"
+
+
+def test_export_allows_normal_keywords_and_dynamic_section_numbers(client, wait_job):
+    """题目版含正常“答案/解析/出处”字样不阻断导出，缺题型按一、二动态编号（P2-1 / P2-9）。"""
+    import io
+    import re
+    import zipfile
+
+    document_id, profile_id, consent_id, point_ids = _prepare(client, wait_job)
+    resp = _generate(
+        client, document_id, profile_id, consent_id, point_ids,
+        config={"single_choice": 0, "true_false": 1, "fill_blank": 1},
+    )
+    quiz_id = resp.json()["quiz_record_id"]
+    wait_job(resp.json()["job_id"], expect="completed")
+    questions = client.get(f"/api/quiz-records/{quiz_id}").json()["questions"]
+    tf = questions[0]
+
+    # 在题干中正常包含“答案、解析、出处”词汇
+    edit = client.patch(
+        f"/api/questions/{tf['id']}",
+        json={
+            "stem": "培训考核文档的答案、解析与出处记录均须由复核人签字归档。",
+            "answer": tf["answer"],
+            "explanation": "制度明确规定考核材料须复核归档。",
+        },
+    )
+    assert edit.status_code == 200 and edit.json()["validation_state"] == "passed"
+
+    client.post(
+        f"/api/quiz-records/{quiz_id}/reviews/bulk",
+        json={"question_ids": [q["id"] for q in questions]},
+    )
+    exp = client.post(
+        f"/api/quiz-records/{quiz_id}/exports",
+        headers={"Idempotency-Key": "export-dynamic-sections"},
+    )
+    assert exp.status_code == 201, exp.text
+    exports = exp.json()
+    student_bytes = client.get(exports["student"]["download_url"]).content
+    with zipfile.ZipFile(io.BytesIO(student_bytes)) as zf:
+        xml = zf.read("word/document.xml").decode("utf-8")
+    full_text = "".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", xml))
+    assert "一、判断题" in full_text
+    assert "二、填空题" in full_text
+    assert "二、判断题" not in full_text
+    assert "三、填空题" not in full_text
+    assert "答案、解析与出处" in full_text
+    assert "答案:" not in full_text
+    assert "解析:" not in full_text
+    assert "出处:" not in full_text
+    assert "原文:" not in full_text

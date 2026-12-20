@@ -102,7 +102,7 @@ export const listExports = (quizId: string) =>
 export const createExports = (quizId: string, options?: { title?: string }) =>
   apiPost<{ student: ExportFileDto; answer: ExportFileDto }>(
     `/api/quiz-records/${quizId}/exports`,
-    options?.title?.trim() ? { title: options.title.trim() } : undefined,
+    options && options.title !== undefined ? { title: options.title.trim() } : undefined,
     true,
   );
 export const quizDeletionImpact = (id: string) =>

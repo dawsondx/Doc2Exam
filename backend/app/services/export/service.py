@@ -34,10 +34,23 @@ from app.models import (
 
 logger = logging.getLogger("ai_quiz")
 
-SECTION_TITLES = (
-    ("single_choice", "一、单选题"),
-    ("true_false", "二、判断题"),
-    ("fill_blank", "三、填空题"),
+SECTION_NUMBERS = ("一", "二", "三")
+SECTION_TYPES = (
+    ("single_choice", "单选题"),
+    ("true_false", "判断题"),
+    ("fill_blank", "填空题"),
+)
+
+SENTINEL_RE = re.compile(r"SENTINEL-[A-Za-z0-9_-]+")
+ANSWER_META_PREFIXES = (
+    "答案:",
+    "解析:",
+    "出处:",
+    "原文:",
+    "答案：",
+    "解析：",
+    "出处：",
+    "原文：",
 )
 
 BLANK = "____"
@@ -104,9 +117,9 @@ def _build_context(session: Session, quiz: QuizRecord, *,
         .order_by(Question.slot_number)
         .all()
     )
-    sections = []
+    sections: list[dict[str, Any]] = []
     counter = 0
-    for qtype, title in SECTION_TITLES:
+    for qtype, label in SECTION_TYPES:
         items = []
         for q in questions:
             if q.question_type.value != qtype:
@@ -143,7 +156,8 @@ def _build_context(session: Session, quiz: QuizRecord, *,
                 })
             items.append(item)
         if items:
-            sections.append({"title": title, "questions": items})
+            prefix = SECTION_NUMBERS[len(sections)]
+            sections.append({"title": f"{prefix}、{label}", "questions": items})
 
     return {
         "title": "AI出题精灵 - 试题" if not show_answers else "AI出题精灵 - 试题(答案版)",
@@ -204,14 +218,56 @@ def _docx_full_text(path: Path) -> str:
     return "".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", xml))
 
 
-def _verify_export(path: Path, quiz: QuizRecord, *, show_answers: bool,
-                   context: dict[str, Any]) -> None:
-    """用 python-docx 重新打开并校验(规格 15.5)。"""
+def _collect_sentinels(values: list[str | None]) -> set[str]:
+    result: set[str] = set()
+    for value in values:
+        if not value:
+            continue
+        result.update(SENTINEL_RE.findall(value))
+    return result
+
+
+def _answer_only_sentinels(
+    session: Session, quiz: QuizRecord, context: dict[str, Any]
+) -> set[str]:
+    questions = (
+        session.query(Question)
+        .filter(Question.quiz_record_id == quiz.id)
+        .order_by(Question.slot_number)
+        .all()
+    )
+    student_values: list[str | None] = [
+        str(context.get("title") or ""),
+        str(context.get("sources") or ""),
+    ]
+    answer_values: list[str | None] = []
+    for q in questions:
+        student_values.append(q.stem)
+        student_values.extend(q.options or [])
+        answer_values.append(q.answer)
+        answer_values.extend(q.acceptable_answers or [])
+        answer_values.append(q.explanation)
+        if q.source_block_id:
+            block = session.get(SourceBlock, q.source_block_id)
+            if block:
+                answer_values.append(block.locator_label)
+                answer_values.append(block.text)
+    return _collect_sentinels(answer_values) - _collect_sentinels(student_values)
+
+
+def _verify_export(
+    path: Path,
+    quiz: QuizRecord,
+    *,
+    show_answers: bool,
+    context: dict[str, Any],
+    answer_only_sentinels: set[str] | None = None,
+) -> None:
+    """用 python-docx 重新打开并校验(规格 15.5、v2.0 B.4)。"""
     from docx import Document as DocxDocument
 
     doc = DocxDocument(str(path))
     full_text = _docx_full_text(path)
-    _ = doc
 
     expected_total = sum(
         quiz.question_config.get(k, 0) for k in ("single_choice", "true_false", "fill_blank")
@@ -231,14 +287,28 @@ def _verify_export(path: Path, quiz: QuizRecord, *, show_answers: bool,
             raise ApiError(500, "EXPORT_FAILED",
                            f"题号 {q['number']} 缺失。", "查看错误并重试")
 
-    if "SENTINEL-" in full_text:
-        raise ApiError(500, "EXPORT_FAILED", "导出文件包含内部校验标记。",
-                       "查看错误并重试")
     if not show_answers:
-        for keyword in ("答案", "解析", "出处"):
-            if keyword in full_text:
-                raise ApiError(500, "EXPORT_FAILED",
-                               f"题目版不应包含{keyword}。", "查看错误并重试")
+        paragraph_texts = [p.text.strip() for p in doc.paragraphs]
+        for table in doc.tables:
+            for row in table.rows:
+                for cell in row.cells:
+                    paragraph_texts.extend(p.text.strip() for p in cell.paragraphs)
+        for text in paragraph_texts:
+            if text.startswith(ANSWER_META_PREFIXES):
+                raise ApiError(
+                    500,
+                    "EXPORT_FAILED",
+                    "题目版包含答案侧元数据段落,已中止导出。",
+                    "查看错误并重试",
+                )
+        exported_sentinels = _collect_sentinels([full_text])
+        if answer_only_sentinels and (answer_only_sentinels & exported_sentinels):
+            raise ApiError(
+                500,
+                "EXPORT_FAILED",
+                "题目版包含仅属于答案侧的校验标记,已中止导出。",
+                "查看错误并重试",
+            )
     else:
         for label in ("答案:", "解析:", "出处:", "原文:"):
             if full_text.count(label) < expected_total:
@@ -283,7 +353,18 @@ def generate_exports(quiz_record_id: str) -> ExportResult:
             tpl.render(context, autoescape=True)
             temp_path = config.TEMP_DIR / f"export-{batch_id}-{kind.value}.docx"
             tpl.save(str(temp_path))
-            _verify_export(temp_path, quiz, show_answers=show_answers, context=context)
+            sentinels = (
+                _answer_only_sentinels(session, quiz, context)
+                if not show_answers
+                else None
+            )
+            _verify_export(
+                temp_path,
+                quiz,
+                show_answers=show_answers,
+                context=context,
+                answer_only_sentinels=sentinels,
+            )
             final_name = f"{uuid.uuid4()}.docx"
             final_path = config.EXPORTS_DIR / final_name
             temp_files.append((temp_path, final_path))
