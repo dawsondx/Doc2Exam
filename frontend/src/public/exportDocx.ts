@@ -204,7 +204,7 @@ export async function buildExportBlob(
       });
     }
     if (role === "section") {
-      return new Paragraph({ spacing: { before: 240, after: 120 },
+      return new Paragraph({ keepNext: true, spacing: { before: 240, after: 120 },
         children: [new TextRun({ text, bold: true, size: 28 })] });
     }
     if (role === "stem") {
