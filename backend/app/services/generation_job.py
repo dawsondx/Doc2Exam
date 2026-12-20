@@ -300,19 +300,42 @@ async def run(job_id: str) -> None:
             .all()
         }
 
-        job.total = len(questions)
+        config_snapshot = job.config_snapshot or {}
+        mode = config_snapshot.get("mode")
+        snapshot_qids = [
+            str(qid) for qid in (config_snapshot.get("question_ids") or []) if qid
+        ]
+        target_id_set = (
+            set(snapshot_qids) if mode == "regenerate" and snapshot_qids else None
+        )
+
+        if target_id_set is not None:
+            target_questions = [q for q in questions if q.id in target_id_set]
+        else:
+            target_questions = questions
+
+        job.total = len(target_questions)
         job.stage = "generating"
         session.commit()
 
-        question_ids = [q.id for q in questions]
-        slot_pinned = {
-            q.slot_number: q.knowledge_point_id
-            for q in questions
-            if q.knowledge_point_id
-            and q.validation_state == "passed"
-            and bool(q.stem)
-            and q.review_state != "rejected"
-        }
+        question_ids = [q.id for q in target_questions]
+        target_slot_numbers = {q.slot_number for q in target_questions}
+        if target_id_set is not None:
+            # 单题重生成模式：仅释放目标槽位考点，其余所有槽位（含已驳回/未复核/已通过）一律固定保留
+            slot_pinned = {
+                q.slot_number: q.knowledge_point_id
+                for q in questions
+                if q.id not in target_id_set and q.knowledge_point_id
+            }
+        else:
+            slot_pinned = {
+                q.slot_number: q.knowledge_point_id
+                for q in questions
+                if q.knowledge_point_id
+                and q.validation_state == "passed"
+                and bool(q.stem)
+                and q.review_state != "rejected"
+            }
         used_points = set(slot_pinned.values())
         quiz_id = quiz.id
         quiz_config = dict(quiz.question_config)
@@ -321,10 +344,19 @@ async def run(job_id: str) -> None:
     finally:
         session.close()
 
-    # 重新运行全局匹配(与创建时同 seed,确定一致；保留已通过且未驳回槽位的考点)
+    # 重新运行全局匹配(与创建时同 seed,确定一致；保留固定槽位的考点)
     slots = allocation.build_slots(quiz_config, seed)
+    active_slots = (
+        [
+            s
+            for s in slots
+            if s.slot_number in target_slot_numbers or s.slot_number in slot_pinned
+        ]
+        if target_id_set is not None
+        else slots
+    )
     candidates: dict[int, list[str]] = {}
-    for slot in slots:
+    for slot in active_slots:
         pinned = slot_pinned.get(slot.slot_number)
         if pinned:
             candidates[slot.slot_number] = [pinned]
@@ -336,7 +368,7 @@ async def run(job_id: str) -> None:
                 and fp_kid not in used_points
             ]
     match = allocation.bipartite_match(
-        [s.slot_number for s in slots], candidates, seed
+        [s.slot_number for s in active_slots], candidates, seed
     ) or {}
 
     client = _make_client_by_id(profile_id)

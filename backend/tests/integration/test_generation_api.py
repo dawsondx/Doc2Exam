@@ -501,3 +501,111 @@ def test_export_allows_normal_keywords_and_dynamic_section_numbers(client, wait_
     assert "解析:" not in full_text
     assert "出处:" not in full_text
     assert "原文:" not in full_text
+
+
+def test_regenerate_single_question_does_not_overwrite_rejected_sibling(client, wait_job):
+    """同卷存在已驳回 Q2 时，仅重生成 Q1 不应修改 Q2 内容、版本与驳回状态（P1-R3）。"""
+    document_id, profile_id, consent_id, point_ids = _prepare(client, wait_job)
+    resp = _generate(
+        client, document_id, profile_id, consent_id, point_ids,
+        config={"single_choice": 0, "true_false": 2, "fill_blank": 0},
+    )
+    assert resp.status_code == 202, resp.text
+    quiz_id = resp.json()["quiz_record_id"]
+    wait_job(resp.json()["job_id"], expect="completed")
+
+    questions = client.get(f"/api/quiz-records/{quiz_id}").json()["questions"]
+    assert len(questions) == 2
+    client.post(
+        f"/api/quiz-records/{quiz_id}/reviews/bulk",
+        json={"question_ids": [q["id"] for q in questions]},
+    )
+
+    q1, q2 = questions[0], questions[1]
+    rej = client.post(f"/api/questions/{q2['id']}/review", json={"decision": "reject"})
+    assert rej.status_code == 200
+
+    before = client.get(f"/api/quiz-records/{quiz_id}").json()["questions"]
+    before_q1, before_q2 = before[0], before[1]
+    assert before_q1["review_state"] == "approved"
+    assert before_q2["review_state"] == "rejected"
+
+    regen = client.post(
+        f"/api/questions/{q1['id']}/regenerate",
+        json={"consent_id": consent_id},
+        headers={"Idempotency-Key": "regen-q1-keep-q2-rejected"},
+    )
+    assert regen.status_code == 202, regen.text
+    wait_job(regen.json()["job_id"], expect="completed")
+
+    after = client.get(f"/api/quiz-records/{quiz_id}").json()["questions"]
+    after_q1, after_q2 = after[0], after[1]
+    assert after_q1["validation_state"] == "passed"
+    assert after_q1["review_state"] == "unreviewed"
+    assert after_q1["attempt_count"] >= before_q1["attempt_count"] + 1
+
+    # Q2 必须完全保持原样：内容、答案、解析、考点、attempt_count 与 rejected 状态一字未改
+    assert after_q2["review_state"] == "rejected"
+    assert after_q2["attempt_count"] == before_q2["attempt_count"]
+    assert after_q2["stem"] == before_q2["stem"]
+    assert after_q2["answer"] == before_q2["answer"]
+    assert after_q2["explanation"] == before_q2["explanation"]
+    assert after_q2["knowledge_point_id"] == before_q2["knowledge_point_id"]
+
+
+def test_verify_export_blocks_real_student_leakage(tmp_path):
+    """_verify_export 对题目版真实泄露（答案元数据段落或答案侧 SENTINEL- 标记）必须阻断导出。"""
+    import pytest
+    from docx import Document as DocxDocument
+
+    from app.api.errors import ApiError
+    from app.models import QuizRecord
+    from app.services.export.service import _verify_export
+
+    quiz = QuizRecord(
+        question_config={"single_choice": 0, "true_false": 1, "fill_blank": 0},
+        ai_profile_id="p1",
+        ai_profile_name="测试",
+        base_url_host="127.0.0.1",
+        model_name="mock",
+        prompt_version="1.0",
+        seed=1,
+        consent_id="c1",
+        profile_fingerprint="fp",
+    )
+    context = {
+        "sections": [
+            {"questions": [{"number": 1}]},
+        ],
+    }
+
+    # 1. 题目版泄露独立“答案:”元数据段落 -> 必须阻断
+    leaked_meta = tmp_path / "leaked_meta.docx"
+    doc_meta = DocxDocument()
+    doc_meta.add_paragraph("一、判断题")
+    doc_meta.add_paragraph("1. 培训记录需要及时归档。")
+    doc_meta.add_paragraph("答案: 正确")
+    doc_meta.save(str(leaked_meta))
+
+    with pytest.raises(ApiError) as exc_meta:
+        _verify_export(leaked_meta, quiz, show_answers=False, context=context)
+    assert exc_meta.value.code == "EXPORT_FAILED"
+    assert "答案侧元数据" in exc_meta.value.message
+
+    # 2. 题目版泄露答案侧专属 SENTINEL- 标记 -> 必须阻断
+    leaked_sentinel = tmp_path / "leaked_sentinel.docx"
+    doc_sentinel = DocxDocument()
+    doc_sentinel.add_paragraph("一、判断题")
+    doc_sentinel.add_paragraph("1. 培训记录需要及时归档 SENTINEL-ANS-999。")
+    doc_sentinel.save(str(leaked_sentinel))
+
+    with pytest.raises(ApiError) as exc_sentinel:
+        _verify_export(
+            leaked_sentinel,
+            quiz,
+            show_answers=False,
+            context=context,
+            answer_only_sentinels={"SENTINEL-ANS-999"},
+        )
+    assert exc_sentinel.value.code == "EXPORT_FAILED"
+    assert "校验标记" in exc_sentinel.value.message

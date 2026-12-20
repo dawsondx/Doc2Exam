@@ -71,6 +71,7 @@ function QuestionCard({
   publicView,
   authorized,
   onDirtyChange,
+  discardEpoch = 0,
 }: {
   publicView: boolean;
   question: QuestionDto;
@@ -79,6 +80,7 @@ function QuestionCard({
   regenerate: (question: QuestionDto) => void;
   authorized: boolean;
   onDirtyChange?: (questionId: string, dirty: boolean) => void;
+  discardEpoch?: number;
 }) {
   const { quizRecordId, refreshQuiz } = useWorkflow();
   const { push } = useToast();
@@ -103,6 +105,10 @@ function QuestionCard({
   useEffect(() => {
     onDirtyChange?.(question.id, isDirty);
   }, [question.id, isDirty, onDirtyChange]);
+
+  useEffect(() => {
+    if (discardEpoch > 0) setEditing(false);
+  }, [discardEpoch]);
 
   useEffect(() => () => {
     onDirtyChange?.(question.id, false);
@@ -576,6 +582,12 @@ export function ReviewPage({
   const [bulkBusy, setBulkBusy] = useState(false);
   const [confirmBulkOpen, setConfirmBulkOpen] = useState(false);
   const [filter, setFilter] = useState<"all" | "pending" | "approved" | "issues" | "missing">("all");
+  const [discardEpoch, setDiscardEpoch] = useState(0);
+  const [pendingDiscard, setPendingDiscard] = useState<{
+    description: string;
+    confirmLabel: string;
+    action: () => void;
+  } | null>(null);
   const dirtyIdsRef = useRef(new Set<string>());
 
   const activeProfile = profiles.find((p) => p.id === activeProfileId) ?? profiles[0];
@@ -696,6 +708,58 @@ export function ReviewPage({
       window.removeEventListener("keydown", key);
     };
   }, [current?.id, publicView]);
+
+  function runFillMissing() {
+    if (!quizRecordId) return;
+    void api
+      .fillMissing(quizRecordId, consentId ?? "")
+      .then((result) => {
+        if (onFill) return onFill(result.job_id);
+        setGenerationJobId(result.job_id);
+        goto(5);
+      })
+      .catch((error: unknown) =>
+        push({
+          tone: "danger",
+          message: error instanceof ApiError ? error.message : "继续补题失败",
+        }),
+      );
+  }
+
+  function handleFillMissingClick() {
+    if (dirtyIdsRef.current.size > 0) {
+      setPendingDiscard({
+        description: "当前审校页面还有未保存的题目修改，继续补题将离开当前页面并丢失这些修改。确认继续吗？",
+        confirmLabel: "放弃修改并继续补题",
+        action: () => {
+          dirtyIdsRef.current.clear();
+          onDirtyChange?.(false);
+          setDiscardEpoch((n) => n + 1);
+          runFillMissing();
+        },
+      });
+      return;
+    }
+    runFillMissing();
+  }
+
+  function handleFilterChange(nextFilter: "all" | "pending" | "approved" | "issues" | "missing") {
+    if (nextFilter === filter) return;
+    if (dirtyIdsRef.current.size > 0) {
+      setPendingDiscard({
+        description: "当前审校页面还有未保存的题目修改，切换筛选将收起或卸载正在编辑的题卡并丢失这些修改。确认切换吗？",
+        confirmLabel: "放弃修改并切换",
+        action: () => {
+          dirtyIdsRef.current.clear();
+          onDirtyChange?.(false);
+          setDiscardEpoch((n) => n + 1);
+          setFilter(nextFilter);
+        },
+      });
+      return;
+    }
+    setFilter(nextFilter);
+  }
 
   async function bulkApprove() {
     if (!quizRecordId || !passed.length) return;
@@ -821,21 +885,7 @@ export function ReviewPage({
             <Button
               variant="secondary"
               disabled={!isAuthorized || Boolean(activeId)}
-              onClick={() =>
-                void api
-                  .fillMissing(quizRecordId, consentId ?? "")
-                  .then((result) => {
-                    if (onFill) return onFill(result.job_id);
-                    setGenerationJobId(result.job_id);
-                    goto(5);
-                  })
-                  .catch((error: unknown) =>
-                    push({
-                      tone: "danger",
-                      message: error instanceof ApiError ? error.message : "继续补题失败",
-                    }),
-                  )
-              }
+              onClick={handleFillMissingClick}
             >
               继续补题
             </Button>
@@ -850,7 +900,7 @@ export function ReviewPage({
           <Segmented
             label="题目状态筛选"
             value={filter}
-            onChange={setFilter}
+            onChange={handleFilterChange}
             options={[
               { value: "all", label: "全部", count: questions.length },
               { value: "pending", label: "待复核", count: questions.filter(pending).length },
@@ -883,12 +933,28 @@ export function ReviewPage({
               frozenPoints={quiz?.frozen_points ?? []}
               authorized={isAuthorized}
               onDirtyChange={handleDirtyChange}
+              discardEpoch={discardEpoch}
             />
           </li>
         ))}
       </ul>
       {publicView && current && <SourcePanel question={current} />}
       </div>
+
+      <ConfirmDialog
+        open={Boolean(pendingDiscard)}
+        title="有未保存的编辑"
+        tone="warning"
+        confirmLabel={pendingDiscard?.confirmLabel ?? "放弃修改并继续"}
+        cancelLabel="留在当前页"
+        onCancel={() => setPendingDiscard(null)}
+        onConfirm={() => {
+          const action = pendingDiscard?.action;
+          setPendingDiscard(null);
+          action?.();
+        }}
+        description={pendingDiscard?.description}
+      />
 
       <ConfirmDialog
         open={confirmBulkOpen}

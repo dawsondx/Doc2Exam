@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PUBLIC_LIMITS, PUBLIC_PROFILE_ID, emptyState, type AiTask } from "../src/public/model";
+import { EngineError, PUBLIC_LIMITS, PUBLIC_PROFILE_ID, emptyState, type AiTask } from "../src/public/model";
 import { splitDocxItem } from "../src/public/text";
 import { describeRange, draftLabel } from "../src/public/workflow";
 import * as store from "../src/public/store";
@@ -20,101 +20,128 @@ vi.mock("../src/public/parse", () => ({
 
 import * as engine from "../src/public/engine";
 
-/** 轻量内存 IndexedDB 替身，支持按需注入事务写入失败。 */
+/** 轻量内存 IndexedDB 替身，支持事务写入失败、onblocked、onversionchange 与异步延迟控制。 */
 function createFakeIndexedDb() {
   const stores = new Map<string, Map<string, unknown>>();
   let failNextError: DOMException | null = null;
+  let blockNextOpen = false;
+  let blobPutGate: Promise<void> | null = null;
+  const openConnections: Array<{
+    closed: boolean;
+    onversionchange: (() => void) | null;
+    close: () => void;
+  }> = [];
 
   const ensureStore = (name: string) => {
     if (!stores.has(name)) stores.set(name, new Map());
     return stores.get(name)!;
   };
 
-  const makeDb = () => ({
-    objectStoreNames: {
-      contains: (name: string) => stores.has(name),
-    },
-    createObjectStore: (name: string) => {
-      ensureStore(name);
-      return {};
-    },
-    transaction: (storeNames: string | string[], mode: IDBTransactionMode) => {
-      const tx: {
-        error: DOMException | null;
-        oncomplete: (() => void) | null;
-        onerror: (() => void) | null;
-        onabort: (() => void) | null;
-        objectStore: (name: string) => {
-          get: (key: string) => { result: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null };
-          put: (value: unknown, key: string) => void;
-          delete: (key: string) => void;
-          clear: () => void;
-        };
-      } = {
-        error: null,
-        oncomplete: null,
-        onerror: null,
-        onabort: null,
-        objectStore: (name: string) => {
-          const map = ensureStore(name);
-          return {
-            get: (key: string) => {
-              const req = {
-                result: undefined as unknown,
-                onsuccess: null as (() => void) | null,
-                onerror: null as (() => void) | null,
-              };
-              queueMicrotask(() => {
-                req.result = map.get(key);
-                req.onsuccess?.();
-                tx.oncomplete?.();
-              });
-              return req;
-            },
-            put: (value: unknown, key: string) => {
-              queueMicrotask(() => {
-                if (failNextError) {
-                  tx.error = failNextError;
-                  failNextError = null;
-                  tx.onerror?.();
-                  return;
-                }
-                map.set(key, value);
-                tx.oncomplete?.();
-              });
-            },
-            delete: (key: string) => {
-              queueMicrotask(() => {
-                map.delete(key);
-                tx.oncomplete?.();
-              });
-            },
-            clear: () => {
-              queueMicrotask(() => {
-                map.clear();
-                tx.oncomplete?.();
-              });
-            },
+  const makeDb = () => {
+    const conn = {
+      closed: false,
+      onversionchange: null as (() => void) | null,
+      close() {
+        this.closed = true;
+      },
+      objectStoreNames: {
+        contains: (name: string) => stores.has(name),
+      },
+      createObjectStore: (name: string) => {
+        ensureStore(name);
+        return {};
+      },
+      transaction: (storeNames: string | string[], mode: IDBTransactionMode) => {
+        const tx: {
+          error: DOMException | null;
+          oncomplete: (() => void) | null;
+          onerror: (() => void) | null;
+          onabort: (() => void) | null;
+          objectStore: (name: string) => {
+            get: (key: string) => { result: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null };
+            put: (value: unknown, key: string) => void;
+            delete: (key: string) => void;
+            clear: () => void;
           };
-        },
-      };
-      void storeNames;
-      void mode;
-      return tx;
-    },
-  });
+        } = {
+          error: null,
+          oncomplete: null,
+          onerror: null,
+          onabort: null,
+          objectStore: (name: string) => {
+            const map = ensureStore(name);
+            return {
+              get: (key: string) => {
+                const req = {
+                  result: undefined as unknown,
+                  onsuccess: null as (() => void) | null,
+                  onerror: null as (() => void) | null,
+                };
+                queueMicrotask(() => {
+                  req.result = map.get(key);
+                  req.onsuccess?.();
+                  tx.oncomplete?.();
+                });
+                return req;
+              },
+              put: (value: unknown, key: string) => {
+                const exec = () => {
+                  if (failNextError) {
+                    tx.error = failNextError;
+                    failNextError = null;
+                    tx.onerror?.();
+                    return;
+                  }
+                  map.set(key, value);
+                  tx.oncomplete?.();
+                };
+                if (name === "export_blobs" && blobPutGate) {
+                  void blobPutGate.then(exec);
+                } else {
+                  queueMicrotask(exec);
+                }
+              },
+              delete: (key: string) => {
+                queueMicrotask(() => {
+                  map.delete(key);
+                  tx.oncomplete?.();
+                });
+              },
+              clear: () => {
+                queueMicrotask(() => {
+                  map.clear();
+                  tx.oncomplete?.();
+                });
+              },
+            };
+          },
+        };
+        void storeNames;
+        void mode;
+        return tx;
+      },
+    };
+    openConnections.push(conn);
+    return conn;
+  };
 
   const fakeIdb = {
     open: (_name: string, _version?: number) => {
       const db = makeDb();
       const req = {
         result: db,
+        error: null as DOMException | null,
         onupgradeneeded: null as (() => void) | null,
         onsuccess: null as (() => void) | null,
         onerror: null as (() => void) | null,
         onblocked: null as (() => void) | null,
       };
       queueMicrotask(() => {
+        if (blockNextOpen) {
+          blockNextOpen = false;
+          req.onblocked?.();
+          return;
+        }
         req.onupgradeneeded?.();
         req.onsuccess?.();
       });
@@ -125,8 +152,20 @@ function createFakeIndexedDb() {
   return {
     fakeIdb,
     stores,
+    openConnections,
     failNextWith: (error: DOMException) => {
       failNextError = error;
+    },
+    blockNextOpenOnce: () => {
+      blockNextOpen = true;
+    },
+    setBlobPutGate: (gate: Promise<void> | null) => {
+      blobPutGate = gate;
+    },
+    triggerVersionChange: () => {
+      for (const conn of openConnections) {
+        if (!conn.closed) conn.onversionchange?.();
+      }
     },
   };
 }
@@ -209,6 +248,120 @@ describe("store IndexedDB 写入失败告警与独立 Blob 存储", () => {
     const migrated = await store.loadExportBlob("exp-legacy-1");
     expect(migrated).toBeInstanceOf(Blob);
     expect(await migrated!.text()).toBe("legacy-docx-bytes");
+  });
+
+  it("跨标签页 onblocked 触发只读保护与告警，阻止 saveState/retryPersist 清空原数据，且 onversionchange 会主动关闭连接（P1-R1）", async () => {
+    const idb = createFakeIndexedDb();
+    vi.stubGlobal("indexedDB", idb.fakeIdb);
+    store.resetStoreForTests();
+
+    const existing = emptyState();
+    existing.quizzes.push({
+      id: "quiz-keep-1",
+      status: "ready",
+      question_config: { single_choice: 0, true_false: 1, fill_blank: 0 },
+      ai_profile_name: "测试",
+      model_name: "mock",
+      seed: 1,
+      created_at: "2026-12-20T00:00:00Z",
+      updated_at: "2026-12-20T00:00:00Z",
+      documents: ["重要制度.docx"],
+      document_ids: ["doc-keep-1"],
+      questions: [],
+    });
+    idb.stores.set("workspace", new Map([["state", existing]]));
+    idb.stores.set("export_blobs", new Map());
+
+    // 模拟老标签页占用 v1 导致新标签页升级遇 onblocked
+    idb.blockNextOpenOnce();
+    const blockedLoaded = await store.loadState();
+    expect(blockedLoaded.quizzes).toHaveLength(0);
+    expect(store.isReadOnlyProtected()).toBe(true);
+    expect(store.getPersistError()).toMatchObject({
+      code: "STORAGE_BLOCKED",
+    });
+    expect(store.getPersistError()?.message).toContain("其他标签页");
+
+    // 即使老标签页随后关闭，未重新加载真实 DB 前，saveState 与 retryPersist 绝不可把空状态覆写进 DB
+    await store.saveState(blockedLoaded);
+    const retryOk = await store.retryPersist();
+    expect(retryOk).toBe(false);
+    const storedAfterSave = idb.stores.get("workspace")?.get("state") as ReturnType<typeof emptyState>;
+    expect(storedAfterSave.quizzes).toHaveLength(1);
+    expect(storedAfterSave.quizzes[0].id).toBe("quiz-keep-1");
+
+    // 显式重新加载后退出只读保护并恢复真实数据
+    const reloaded = await store.loadState();
+    expect(store.isReadOnlyProtected()).toBe(false);
+    expect(store.getPersistError()).toBeNull();
+    expect(reloaded.quizzes).toHaveLength(1);
+    expect(reloaded.quizzes[0].id).toBe("quiz-keep-1");
+
+    // 验证成功打开的连接绑定了 onversionchange 并会主动关闭释放阻塞
+    const activeConn = idb.openConnections.at(-1)!;
+    expect(activeConn.closed).toBe(false);
+    idb.triggerVersionChange();
+    expect(activeConn.closed).toBe(true);
+  });
+
+  it("deleteExportBlobs 与 saveExportBlob 串行无孤儿复活，且旧快照迁移写入失败时不擦除内联 blob（P2-R2）", async () => {
+    const idb = createFakeIndexedDb();
+    vi.stubGlobal("indexedDB", idb.fakeIdb);
+    store.resetStoreForTests();
+    engine.resetEngineForTests();
+
+    // 1. 并发时序：先入队慢速 saveExportBlob，紧接着调用 deleteExportBlobs，最终 export_blobs 不得残留孤儿 Blob
+    let releasePut!: () => void;
+    idb.setBlobPutGate(new Promise<void>((resolve) => { releasePut = resolve; }));
+    const blobA = new Blob(["export-a"]);
+    const blobB = new Blob(["export-b"]);
+    const saveA = store.saveExportBlob("exp-race-1", blobA);
+    const saveB = store.saveExportBlob("exp-race-2", blobB);
+    const delPromise = store.deleteExportBlobs(["exp-race-1", "exp-race-2"]);
+    releasePut();
+    idb.setBlobPutGate(null);
+    await Promise.all([saveA, saveB, delPromise]);
+    await store.pendingWrites();
+    expect(idb.stores.get("export_blobs")?.has("exp-race-1")).toBe(false);
+    expect(idb.stores.get("export_blobs")?.has("exp-race-2")).toBe(false);
+
+    // 2. 旧快照迁移遇 QuotaExceededError：不得擦除 workspace["state"] 中的内联 blob；重试成功后才落盘并清理
+    store.resetStoreForTests();
+    engine.resetEngineForTests();
+    const legacyBlob = new Blob(["precious-legacy-docx"]);
+    const legacyState = emptyState();
+    legacyState.exports["quiz-quota"] = [
+      {
+        id: "exp-quota-1",
+        batch_id: "batch-q",
+        kind: "student",
+        filename: "quota.docx",
+        download_url: "blob:stale-url",
+        is_current: true,
+        created_at: "2026-12-20T00:00:00Z",
+        blob: legacyBlob,
+      },
+    ];
+    idb.stores.set("workspace", new Map([["state", legacyState]]));
+    idb.stores.set("export_blobs", new Map());
+
+    idb.failNextWith(new DOMException("Quota exceeded", "QuotaExceededError"));
+    const loaded = await engine.ensureState();
+    await store.pendingWrites();
+    expect(store.getPersistError()).toMatchObject({ code: "STORAGE_QUOTA_EXCEEDED" });
+    // 迁移失败时，内存与已持久化的 workspace["state"] 均保留内联 blob
+    expect(loaded.exports["quiz-quota"][0].blob).toBeInstanceOf(Blob);
+    const persistedDuringFailure = idb.stores.get("workspace")?.get("state") as ReturnType<typeof emptyState>;
+    expect(persistedDuringFailure.exports["quiz-quota"][0].blob).toBeInstanceOf(Blob);
+    expect(idb.stores.get("export_blobs")?.has("exp-quota-1")).toBe(false);
+
+    // 重试持久化成功后，Blob 进入 export_blobs 且内联 blob 被安全清理
+    const retried = await store.retryPersist();
+    expect(retried).toBe(true);
+    expect(store.getPersistError()).toBeNull();
+    expect(idb.stores.get("export_blobs")?.get("exp-quota-1")).toBeInstanceOf(Blob);
+    const persistedAfterRetry = idb.stores.get("workspace")?.get("state") as ReturnType<typeof emptyState>;
+    expect(persistedAfterRetry.exports["quiz-quota"][0].blob).toBeUndefined();
   });
 });
 
@@ -406,11 +559,12 @@ describe("engine 核心边界修复（P1-4/P1-5/P1-6/P2-2/P2-3/P2-6）", () => {
       payload: { document_ids: ["doc-ab"], auto_generate: false },
     });
 
-    const signals: AbortSignal[] = [];
+    // 1. 主动 cancelJob 立即中止所有并发在途请求的 AbortSignal
+    const cancelSignals: AbortSignal[] = [];
     engine.configureEngineRuntime({
       concurrency: 2,
       aiCaller: (_task, _beforeSend, signal) => {
-        if (signal) signals.push(signal);
+        if (signal) cancelSignals.push(signal);
         return new Promise(() => {});
       },
     });
@@ -422,9 +576,62 @@ describe("engine 核心边界修复（P1-4/P1-5/P1-6/P2-2/P2-3/P2-6）", () => {
       question_config: { single_choice: 0, true_false: 2, fill_blank: 0 },
       consent_id: consent,
     });
-    expect(signals).toHaveLength(2);
-    expect(signals.every((s) => !s.aborted)).toBe(true);
+    expect(cancelSignals).toHaveLength(2);
+    expect(cancelSignals.every((s) => !s.aborted)).toBe(true);
     engine.cancelJob(created.job_id);
-    expect(signals.every((s) => s.aborted)).toBe(true);
+    expect(cancelSignals.every((s) => s.aborted)).toBe(true);
+
+    // 2. 并发多路中一路抛出 401 致命错误时，立即中止其余并发路的 AbortSignal 并使任务失败
+    blocks.forEach((b, i) => {
+      state.points.push({
+        id: `pt-ab-401-${i}`, extraction_job_id: "ext-ab-401", document_id: "doc-ab", source_block_id: b.id,
+        content: b.text, bloom_level: "remember", category: "职责",
+        eligible_types: ["true_false"], selected: true, selectable: true,
+        requires_source_review: false, created_at: null,
+      });
+    });
+    state.jobs.push({
+      id: "ext-ab-401", job_type: "extraction", status: "completed", stage: "已完成",
+      current: 1, total: 1, error: null, document_id: "doc-ab", quiz_record_id: null,
+      ai_profile_id: PUBLIC_PROFILE_ID, created_at: null, updated_at: null, finished_at: null,
+      payload: { document_ids: ["doc-ab"], auto_generate: false },
+    });
+
+    let callIdx = 0;
+    const fatalSignals: AbortSignal[] = [];
+    let rejectFirst!: (err: unknown) => void;
+    engine.configureEngineRuntime({
+      concurrency: 2,
+      aiCaller: (_task, _beforeSend, signal) => {
+        const idx = callIdx++;
+        if (signal) fatalSignals.push(signal);
+        if (idx === 0) {
+          return new Promise((_resolve, reject) => {
+            rejectFirst = reject;
+          });
+        }
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () => {
+            reject(new EngineError(409, "CANCELLED", "任务已取消。"));
+          });
+        });
+      },
+    });
+    const created401 = engine.createGenerationJob({
+      extraction_job_id: "ext-ab-401",
+      document_ids: ["doc-ab"],
+      selected_point_ids: ["pt-ab-401-0", "pt-ab-401-1"],
+      question_config: { single_choice: 0, true_false: 2, fill_blank: 0 },
+      consent_id: consent,
+    });
+    await vi.waitFor(() => expect(fatalSignals).toHaveLength(2));
+    expect(fatalSignals.every((s) => !s.aborted)).toBe(true);
+
+    rejectFirst(new EngineError(401, "AI_AUTH_FAILED", "API Key 无效或已过期。"));
+    await vi.waitFor(() => {
+      expect(fatalSignals[1].aborted).toBe(true);
+      expect(engine.getJob(created401.job_id).status).toBe("failed");
+    });
+    expect(engine.getJob(created401.job_id).error?.code).toBe("AI_AUTH_FAILED");
   });
 });

@@ -264,6 +264,28 @@ export function byokFingerprint(settings = getByokSettings()): string {
   return `byok:${settings.protocol}:${base}:${settings.model.trim() || "no-model"}`;
 }
 
+export function legacyByokFingerprint(settings = getByokSettings()): string {
+  const host = baseHost(settings.base_url.trim()) || "unconfigured";
+  return `byok:${settings.protocol}:${host}:${settings.model.trim() || "no-model"}`;
+}
+
+export function isLegacyByokFingerprint(fingerprint: string): boolean {
+  return fingerprint.startsWith("byok:") && !fingerprint.includes("://");
+}
+
+export function matchesJobFingerprint(
+  jobFingerprint: string | undefined,
+  settings = getByokSettings(),
+): boolean {
+  if (!jobFingerprint) return true;
+  if (jobFingerprint === byokFingerprint(settings)) return true;
+  // 受控旧格式兼容：仅对不含 "://" 的旧式主机名指纹放行，新格式完整 URL 指纹保持严格校验
+  if (isLegacyByokFingerprint(jobFingerprint)) {
+    return jobFingerprint === legacyByokFingerprint(settings);
+  }
+  return false;
+}
+
 function probeFor(fingerprint: string): ProbeRecord | null {
   const record = readProbeRecord();
   return record && record.fingerprint === fingerprint ? record : null;

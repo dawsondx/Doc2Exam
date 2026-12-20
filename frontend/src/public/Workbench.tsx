@@ -38,6 +38,10 @@ export function Workbench() {
   const [persistRetryFailed, setPersistRetryFailed] = useState(false);
   const [reviewDirty, setReviewDirty] = useState(false);
   const [pendingLeave, setPendingLeave] = useState<(() => void) | null>(null);
+  const reviewDirtyRef = useRef(false);
+  const pageRef = useRef(route.page);
+  const lastConfirmedHashRef = useRef(window.location.hash);
+  const restoringHashRef = useRef<string | null>(null);
   const [documents, setDocuments] = useState<DocumentDto[]>([]);
   const [history, setHistory] = useState<QuizRecordDto[]>([]);
   const [jobs, setJobs] = useState<JobDto[]>([]);
@@ -46,6 +50,13 @@ export function Workbench() {
   const [error, setError] = useState("");
   const [loaded, setLoaded] = useState(false);
   const { page, id } = route;
+  useEffect(() => {
+    pageRef.current = page;
+  }, [page]);
+  const handleReviewDirtyChange = useCallback((dirty: boolean) => {
+    reviewDirtyRef.current = dirty;
+    setReviewDirty(dirty);
+  }, []);
   const paper = (page === "review" || page === "export") && quiz?.id === id ? quiz : null;
   const configure = () => setSettings(true);
   const authorized = !!consentId && !!profiles[0]?.compatible && !profiles[0]?.probe_error;
@@ -74,10 +85,46 @@ export function Workbench() {
   }, []);
   useEffect(() => {
     function change() {
-      setRoute(readRoute());
+      const nextHash = window.location.hash;
+      if (restoringHashRef.current !== null && nextHash === restoringHashRef.current) {
+        restoringHashRef.current = null;
+        return;
+      }
+      restoringHashRef.current = null;
+      if (nextHash === lastConfirmedHashRef.current) return;
+      if (pageRef.current === "review" && reviewDirtyRef.current) {
+        const prevHash = lastConfirmedHashRef.current;
+        restoringHashRef.current = prevHash;
+        if (window.location.hash !== prevHash) {
+          window.location.hash = prevHash;
+        } else {
+          restoringHashRef.current = null;
+        }
+        setPendingLeave(() => () => {
+          restoringHashRef.current = null;
+          reviewDirtyRef.current = false;
+          setReviewDirty(false);
+          const targetHash = nextHash || "#/prepare";
+          if (window.location.hash !== targetHash) {
+            window.location.hash = targetHash;
+          } else {
+            lastConfirmedHashRef.current = targetHash;
+            const nextRoute = readRoute();
+            pageRef.current = nextRoute.page;
+            setRoute(nextRoute);
+            setLoaded(false);
+          }
+        });
+        return;
+      }
+      lastConfirmedHashRef.current = nextHash;
+      const nextRoute = readRoute();
+      pageRef.current = nextRoute.page;
+      setRoute(nextRoute);
       setLibrary(false);
       setPending(undefined);
       setPendingLeave(null);
+      reviewDirtyRef.current = false;
       setReviewDirty(false);
       setSettings(false);
       setLoaded(false);
@@ -186,10 +233,14 @@ export function Workbench() {
     </aside>
     <main className={"desk-main " + page}>
       {persistError && <div className="warning draft-warning persist-warning">
-        <p role="alert">{persistRetryFailed
-          ? "重试保存失败，浏览器本地存储仍无法写入。刷新将丢失最新修改，请清理存储空间或尽快导出。"
-          : persistError.message}</p>
-        <Button variant="secondary" onClick={() => void handleRetryPersist()}>重试保存</Button>
+        <p role="alert">{persistError.code === "STORAGE_BLOCKED" || persistError.code === "STORAGE_READ_ONLY"
+          ? persistError.message
+          : persistRetryFailed
+            ? "重试保存失败，浏览器本地存储仍无法写入。刷新将丢失最新修改，请清理存储空间或尽快导出。"
+            : persistError.message}</p>
+        {persistError.code === "STORAGE_BLOCKED" || persistError.code === "STORAGE_READ_ONLY"
+          ? <Button variant="secondary" onClick={() => window.location.reload()}>刷新页面</Button>
+          : <Button variant="secondary" onClick={() => void handleRetryPersist()}>重试保存</Button>}
       </div>}
       {storageError && <div className="warning draft-warning">
         <p role="alert">{storageError === "retryFailed"
@@ -211,7 +262,7 @@ export function Workbench() {
               publicView
               authorized={authorized}
               onFill={job => open("task/" + job)}
-              onDirtyChange={setReviewDirty}
+              onDirtyChange={handleReviewDirtyChange}
               onNavigate={path => guardNavigation(() => open(path))}
             />
           </> : <Publish quiz={paper} refreshList={refreshList} />}
@@ -234,6 +285,8 @@ export function Workbench() {
       onConfirm={() => {
         const action = pendingLeave;
         setPendingLeave(null);
+        restoringHashRef.current = null;
+        reviewDirtyRef.current = false;
         setReviewDirty(false);
         action?.();
       }}

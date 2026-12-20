@@ -114,6 +114,18 @@ export function buildPrompt(task: AiTask): BuiltPrompt {
   };
 }
 
+function tryParseJsonObject(candidate: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(candidate) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // 非法 JSON 片段，继续扫描
+  }
+  return null;
+}
+
 export function parseLooseJson(content: string): Record<string, unknown> | null {
   const trimmed = content.trim();
   if (!trimmed) return null;
@@ -121,24 +133,32 @@ export function parseLooseJson(content: string): Record<string, unknown> | null 
     .replace(/^```(?:json)?\s*/i, "")
     .replace(/\s*```$/, "")
     .trim();
-  try {
-    const direct = JSON.parse(unfenced) as unknown;
-    if (direct && typeof direct === "object" && !Array.isArray(direct)) {
-      return direct as Record<string, unknown>;
-    }
-  } catch {
-    // 回退到平衡大括号扫描器提取首个完整 JSON 对象
-  }
+  const direct = tryParseJsonObject(unfenced);
+  if (direct) return direct;
 
+  const lastClose = trimmed.lastIndexOf("}");
+  if (lastClose < 0) return null;
+
+  const MAX_ATTEMPTS = 64;
+  const MAX_STEPS = Math.max(trimmed.length * 4, 65_536);
   let searchFrom = 0;
-  while (searchFrom < trimmed.length) {
+  let attempts = 0;
+  let steps = 0;
+
+  while (searchFrom <= lastClose && attempts < MAX_ATTEMPTS && steps < MAX_STEPS) {
     const start = trimmed.indexOf("{", searchFrom);
-    if (start < 0) return null;
+    if (start < 0 || start > lastClose) return null;
+    attempts += 1;
+
     let depth = 0;
     let inString = false;
     let escape = false;
     let foundEnd = -1;
-    for (let i = start; i < trimmed.length; i += 1) {
+    const openStack: number[] = [];
+    const balancedSpans: [number, number][] = [];
+
+    for (let i = start; i <= lastClose; i += 1) {
+      steps += 1;
       const ch = trimmed[i];
       if (inString) {
         if (escape) {
@@ -154,25 +174,46 @@ export function parseLooseJson(content: string): Record<string, unknown> | null 
         inString = true;
       } else if (ch === "{") {
         depth += 1;
+        openStack.push(i);
       } else if (ch === "}") {
         depth -= 1;
+        const matchedStart = openStack.pop();
+        if (matchedStart !== undefined) {
+          // 仅保留外层平衡跨度，避免优先命中内层子对象
+          while (
+            balancedSpans.length > 0 &&
+            balancedSpans[balancedSpans.length - 1][0] >= matchedStart
+          ) {
+            balancedSpans.pop();
+          }
+          balancedSpans.push([matchedStart, i]);
+        }
         if (depth === 0) {
           foundEnd = i;
           break;
         }
       }
     }
+
     if (foundEnd > start) {
-      const candidate = trimmed.slice(start, foundEnd + 1);
-      try {
-        const parsed = JSON.parse(candidate) as unknown;
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          return parsed as Record<string, unknown>;
-        }
-      } catch {
-        // 说明文字中的无效大括号，跳过并尝试下一个 '{'
-      }
+      const parsed = tryParseJsonObject(trimmed.slice(start, foundEnd + 1));
+      if (parsed) return parsed;
+      searchFrom = start + 1;
+      continue;
     }
+
+    // 未闭合前缀且未陷入未闭合字符串：本次单遍扫描已收集全部外层平衡跨度，直接线性校验并退出
+    if (!inString) {
+      let spanAttempts = 0;
+      for (const [spanStart, spanEnd] of balancedSpans) {
+        if (++spanAttempts > MAX_ATTEMPTS) break;
+        const parsed = tryParseJsonObject(trimmed.slice(spanStart, spanEnd + 1));
+        if (parsed) return parsed;
+      }
+      return null;
+    }
+
+    // 前缀含未闭合引号导致吞掉后续对象时，跳过当前起始 '{' 继续尝试
     searchFrom = start + 1;
   }
   return null;

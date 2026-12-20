@@ -16,6 +16,8 @@ import {
   byokFingerprint,
   getByokSettings,
   getByokSummary,
+  isLegacyByokFingerprint,
+  matchesJobFingerprint,
   sleepWithSignal,
   type AiTask,
 } from "./aiClient";
@@ -195,9 +197,11 @@ export function ensureState(): Promise<PublicState> {
           }
           if (file.blob instanceof Blob) {
             blobCache.set(file.id, file.blob);
-            void saveExportBlob(file.id, file.blob);
-            delete file.blob;
-            changed = true;
+            const persisted = await saveExportBlob(file.id, file.blob);
+            if (persisted) {
+              delete file.blob;
+              changed = true;
+            }
           }
         }
       }
@@ -420,7 +424,7 @@ function isCancelled(jobId: string): boolean {
 }
 
 function checkJobAccess(job: StoredJob, consentId = job.payload.consent_id) {
-  if (job.payload.profile_fingerprint && job.payload.profile_fingerprint !== byokFingerprint()) {
+  if (!matchesJobFingerprint(job.payload.profile_fingerprint)) {
     throw new EngineError(409, "AI_JOB_PROFILE_CHANGED", "任务使用的服务或模型已变更。", "恢复原配置后继续");
   }
   if (!consentId || consentStatus(PUBLIC_PROFILE_ID).consent?.id !== consentId) {
@@ -1409,11 +1413,14 @@ export function resumeJob(id: string, consentId?: string) {
   Object.assign(job.payload, source.snapshot);
   if ("groupCount" in source) job.total = source.groupCount;
   if (consentId) job.payload.consent_id = consentId;
+  if (job.payload.profile_fingerprint && isLegacyByokFingerprint(job.payload.profile_fingerprint)) {
+    job.payload.profile_fingerprint = byokFingerprint();
+  }
   job.status = "queued";
   job.error = null;
   job.finished_at = null;
   job.updated_at = nowIso();
-  persist();
+  persist(true);
   void runJob(id);
   return { job_id: job.id, status: job.status };
 }
@@ -1959,8 +1966,11 @@ async function hydrateExports(quizId: string) {
     let blob: Blob | null = blobCache.get(file.id) ?? null;
     if (!blob && file.blob instanceof Blob) {
       blob = file.blob;
-      void saveExportBlob(file.id, blob);
-      delete file.blob;
+      const persisted = await saveExportBlob(file.id, blob);
+      if (persisted) {
+        delete file.blob;
+        persist();
+      }
     }
     if (!blob) {
       blob = await loadExportBlob(file.id);
