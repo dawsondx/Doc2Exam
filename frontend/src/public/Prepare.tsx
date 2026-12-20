@@ -98,9 +98,10 @@ export function Prepare({ draft, setDraft, documents, refreshDocuments, configur
     <h1>准备出卷</h1>
     <div className="paper">
       {[draft.saved, draft.older].map((item, i) => item && <div className="line mb-4" key={i}>
-        <small className="min-w-40 flex-1">{draftLabel(item, documents)}</small>
-        <Button variant="secondary" disabled={busy} onClick={() => setDraft(switchDraft(draft, item, documents, true).next)}>
-          {i ? "切换到另一份草稿" : "回到之前的草稿"}
+        <small id={"draft-" + i} className="min-w-40 flex-1">{draftLabel(item, documents)}</small>
+        <Button variant="secondary" aria-describedby={"draft-" + i} disabled={busy}
+          onClick={() => setDraft(switchDraft(draft, item, documents, true).next)}>
+          切换到此草稿
         </Button>
       </div>)}
       <div className="line"><h2 id="materials" tabIndex={-1}>出题材料</h2><small>已选 {selected.length} 份</small></div>

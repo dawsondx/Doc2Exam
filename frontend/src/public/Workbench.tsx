@@ -32,7 +32,7 @@ export function Workbench() {
   const [route, setRoute] = useState(readRoute);
   const [draft, setDraft] = useState(readDraft);
   const [pending, setPending] = useState<ReturnType<typeof switchDraft>>();
-  const [storageError, setStorageError] = useState(false);
+  const [storageError, setStorageError] = useState<"failed" | "retryFailed">();
   const [documents, setDocuments] = useState<DocumentDto[]>([]);
   const [history, setHistory] = useState<QuizRecordDto[]>([]);
   const [jobs, setJobs] = useState<JobDto[]>([]);
@@ -50,12 +50,15 @@ export function Workbench() {
     setHistory(records.items);
     setJobs(tasks.items);
   }, []);
-  useEffect(() => {
+  const saveDraft = useCallback((retry = false) => {
     try {
       sessionStorage.setItem("tiyin-draft", JSON.stringify(draft));
-      setStorageError(false);
-    } catch { setStorageError(true); }
+      setStorageError(undefined);
+    } catch {
+      setStorageError(previous => retry ? "retryFailed" : previous ?? "failed");
+    }
   }, [draft]);
+  useEffect(() => { saveDraft(); }, [saveDraft]);
   useEffect(() => {
     function change() {
       setRoute(readRoute());
@@ -157,7 +160,12 @@ export function Workbench() {
         Dawson 聊 AI 提效 <Icon name="external" size={13} /></a>
     </aside>
     <main className={"desk-main " + page}>
-      {storageError && <p className="warning" role="alert">草稿仅在当前页面可用。刷新或关闭前，请先记下选材和题量。</p>}
+      {storageError && <div className="warning draft-warning">
+        <p role="alert">{storageError === "retryFailed"
+          ? "重试失败，草稿未保存。刷新会丢失修改，请记下范围、题量和模式。"
+          : "草稿未保存，刷新会丢失本次修改。"}</p>
+        <Button variant="secondary" onClick={() => saveDraft(true)}>重试保存</Button>
+      </div>}
       {error || page === "unknown" ? <div role="alert" className="paper">
         <p>{error || "无法识别此链接，请返回准备页。"}</p>
         <Button onClick={() => open("prepare")}>返回准备出卷</Button></div>

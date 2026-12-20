@@ -258,7 +258,7 @@ test("390 原范围调整与当前草稿互不覆盖，重生成和补题重新�
   await tab.reload();
   await verifyDraft();
   await shot(tab,info,"adjust-390");
-  await btn("回到之前的草稿").click();
+  await btn("切换到此草稿").click();
   await expect(tab.getByLabel(/备用.docx 用于出题/)).toBeChecked();
   await expect(tab.getByLabel("先审考点")).toBeChecked();
   await tab.goto(url);
@@ -363,10 +363,18 @@ for (const width of [390,1440]) {
     expect(original.ranges?.[original.ids[1]]).toEqual({from:1,to:4});
     expect(original.saved).toEqual({...edited,saved:undefined});
     expect(original.older).toEqual({...spare,saved:undefined});
-    await button(page,"回到之前的草稿").click();
+    const switches = button(page,"切换到此草稿");
+    await expect(switches).toHaveCount(2);
+    await expect(switches.first()).toHaveAccessibleDescription(/303–311/);
+    await expect(switches.last()).toHaveAccessibleDescription(/备用.docx/);
+    await switches.last().click();
+    await expect(page.getByLabel(/备用.docx 用于出题/)).toBeChecked();
+    await switches.last().click();
+    expect(await read(page)).toEqual(original);
+    await switches.first().click();
     const recent = await verify(page,"edited",["段落 303 至 段落 311","晨班.docx"],[1,2,0],false);
     expect(recent).toEqual({...edited,saved:original.older,older:{...original,saved:undefined,older:undefined}});
-    await button(page,"回到之前的草稿").click();
+    await switches.first().click();
     const backup = await verify(page,"spare",["备用.docx"],[0,1,0],true);
     expect(backup).toEqual({...spare,saved:recent.older,older:original.saved});
     await shelf("新建试卷");
@@ -394,7 +402,7 @@ for (const width of [390,1440]) {
     await expect(tab.getByText(/未选材料 · 单选 3/)).toBeVisible();
     expect((await read(tab)).saved).toEqual(settings);
     await tab.reload();
-    await button(tab,"回到之前的草稿").click();
+    await button(tab,"切换到此草稿").click();
     const restored = await verify(tab,"settings",[],[3,1,2],true);
     expect(restored).toEqual({...settings,saved:recent.older});
     await writeFile(info.outputPath("sessionStorage.json"),JSON.stringify(snapshots,null,2));
@@ -403,7 +411,7 @@ for (const width of [390,1440]) {
   });
 }
 
-test("只改模式或只改题量也能换回，存储写入失败提示刷新风险", async ({page}) => {
+test("只改模式或只改题量也能换回", async ({page}) => {
   const trace = await workspace(page);
   trace.holdExtraction = true;
   await page.locator("input[type=file]").setInputFiles(await file("晨班",morning));
@@ -418,26 +426,86 @@ test("只改模式或只改题量也能换回，存储写入失败提示刷新�
     else await counts(tab,3,1,2);
     await tab.goto(page.url());
     await button(tab,"按原材料调整").click();
-    await button(tab,"回到之前的草稿").click();
+    await button(tab,"切换到此草稿").click();
     await tab.reload();
     await expect(tab.getByLabel("先审考点")).toBeChecked({checked:manual});
     await expect(tab.getByLabel("单选题数量")).toHaveValue(manual ? "6" : "3");
     await expect(tab.getByLabel(/用于出题/)).not.toBeChecked();
     await tab.close();
   }
-  await page.evaluate(() => {
-    const write = Storage.prototype.setItem;
-    Storage.prototype.setItem = function(key, value) {
-      if (key === "tiyin-draft") throw new DOMException("full","QuotaExceededError");
-      write.call(this,key,value);
-    };
-  });
-  await button(page,"返回准备").click();
-  await counts(page,1,1,1);
-  await expect(page.getByRole("alert")).toContainText("草稿仅在当前页面可用");
   expect(trace.calls).toHaveLength(1);
   expect(trace.errors).toEqual([]);
 });
+
+for (const width of [390,1440]) {
+  test(width + " 页底草稿保存失败，保留旧记录并可重试最新修改", async ({page},info) => {
+    await page.setViewportSize({width,height:844});
+    const trace = await workspace(page);
+    const weekend = Array.from({length:420}, (_,i) => "周末第"+(i+1)+"组学员应向蓝队提交回执。");
+    await page.locator("input[type=file]").setInputFiles([
+      await file("周末",weekend),await file("晨班",morning),await file("备用",morning),
+    ]);
+    const summary = page.getByText(/已解析 420/);
+    await summary.click();
+    await page.getByLabel("起始块").fill("301");
+    await page.getByLabel("期望结束块").fill("320");
+    await summary.click();
+    const count = page.getByLabel("判断题数量");
+    const alert = page.getByRole("alert");
+    const retry = button(page,"重试保存");
+    const read = () => page.evaluate(() => sessionStorage.getItem("tiyin-draft"));
+    await expect(count).toHaveValue("3");
+    const previous = await read();
+    for (const recover of [false,true]) {
+      await expect(count).toHaveValue("3");
+      await expect(retry).toHaveCount(0);
+      await page.evaluate(() => {
+        window.scrollTo(0,document.body.scrollHeight);
+        const write = Storage.prototype.setItem;
+        Storage.prototype.setItem = function(key,value) {
+          if (key === "tiyin-draft" && !document.body.dataset.restored)
+            throw new DOMException("full","QuotaExceededError");
+          write.call(this,key,value);
+        };
+      });
+      await shot(page,info,"normal");
+      await count.fill("7");
+      await expect(count).toBeFocused();
+      await expect(alert).toContainText("草稿未保存，刷新会丢失本次修改");
+      for (const item of [alert,retry,count,button(page,"一键出卷")]) {
+        await expect(item).toBeInViewport({ratio:1});
+        expect(await item.evaluate(el => {
+          const r = el.getBoundingClientRect();
+          return el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+        })).toBe(true);
+      }
+      await shot(page,info,"failed");
+      await retry.click();
+      await expect(alert).toContainText("重试失败");
+      await expect(count).toHaveValue("7");
+      expect(await read()).toBe(previous);
+      await shot(page,info,"retry-failed");
+      if (recover) {
+        await count.fill("8");
+        await page.evaluate(() => { document.body.dataset.restored = "yes"; });
+        await expect(alert).toHaveCount(1);
+        expect(await read()).toBe(previous);
+        await retry.click();
+        await expect(alert).toHaveCount(0);
+        const saved = JSON.parse(previous!);
+        saved.config.true_false = 8;
+        expect(JSON.parse((await read())!)).toEqual(saved);
+        await shot(page,info,"recovered");
+      }
+      await page.reload();
+      await expect(count).toHaveValue(recover ? "8" : "3");
+      await page.evaluate(() => window.scrollTo(0,document.body.scrollHeight));
+      await shot(page,info,recover ? "restored" : "previous");
+    }
+    expect(trace.calls).toHaveLength(0);
+    expect(trace.errors).toEqual([]);
+  });
+}
 
 test("密集短段落按真实抽取提示词估算，超限不发请求", async ({page},info) => {
   const trace = await workspace(page);
