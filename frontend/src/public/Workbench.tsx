@@ -13,6 +13,7 @@ import type { DocumentDto, JobDto, QuizRecordDto } from "../types/api";
 import { PUBLIC_PROFILE_ID } from "./model";
 import { Prepare, Task } from "./Prepare";
 import { Publish } from "./Publish";
+import { DEMO_ENTRY_HREF, PRODUCTION_ENTRY_HREF, getPublicStorageKeys } from "./storageKeys";
 import { getPersistError, retryPersist, subscribePersistError, type PersistErrorInfo } from "./store";
 import { describeRange, blank, draftLabel, navigate, problem, readDraft, readRoute, switchDraft, type Draft, type Selection } from "./workflow";
 import "./workbench.css";
@@ -68,7 +69,7 @@ export function Workbench() {
   }, []);
   const saveDraft = useCallback((retry = false) => {
     try {
-      sessionStorage.setItem("tiyin-draft", JSON.stringify(draft));
+      sessionStorage.setItem(getPublicStorageKeys().draft, JSON.stringify(draft));
       setStorageError(undefined);
     } catch {
       setStorageError(previous => retry ? "retryFailed" : previous ?? "failed");
@@ -195,7 +196,12 @@ export function Workbench() {
       <nav aria-label="出卷流程">{["准备出卷","审校","导出"].map((title,i) =>
         <button key={title} aria-current={i === current ? "step" : undefined} disabled={i > 0 && !paper}
           onClick={() => { if (i !== current) guardNavigation(() => open(links[i])); }}><span>0{i+1}</span>{title}</button>)}</nav>
-      {isPublicMockAi && <small className="test-tag">测试模式</small>}
+      <div className="mode-actions">
+        {isPublicMockAi ? <>
+          <span className="mode-badge is-demo" title="内置模拟出题，无需 API Key，数据与正式版独立隔离">免 Key 模拟体验版</span>
+          <a className="mode-switch mode-switch-primary" href={PRODUCTION_ENTRY_HREF}>使用自带 Key 正式版<Icon name="arrowRight" size={14} /></a>
+        </> : <a className="mode-switch" href={DEMO_ENTRY_HREF}>免 Key 模拟体验<Icon name="arrowRight" size={14} /></a>}
+      </div>
       <button className="ai-link" onClick={configure} aria-label="AI 配置">
         <Icon name="sliders" size={17} />AI 配置{authorized && <Icon name="circleCheck" size={15} />}</button>
     </header>

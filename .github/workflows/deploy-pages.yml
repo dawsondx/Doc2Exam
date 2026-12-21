@@ -35,7 +35,10 @@ jobs:
 
       - name: Add Pages metadata
         run: |
+          test -f site-dist/index.html
           test -f site-dist/CNAME
+          test -f site-dist/demo/index.html
+          test ! -e site-dist/demo/CNAME
           touch site-dist/.nojekyll
 
       - name: Publish to gh-pages

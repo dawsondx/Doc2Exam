@@ -35,8 +35,28 @@
 .desk-header nav span { font:500 12px var(--font-outlier) }
 .desk-header nav button:disabled { opacity:.68 }
 .desk-header nav [aria-current] { color:var(--red); border-color:currentColor; font-weight:600 }
-.ai-link { color:var(--pine); border:1px solid #bec7bb; padding:0 15px }
+.ai-link { color:var(--pine); border:1px solid #bec7bb; padding:0 15px; flex-shrink:0 }
 .ai-link:hover, .shelf-item:hover, .shelf-item[aria-current] { background:#e1e8df; color:var(--pine) }
+.mode-actions { display:flex; align-items:center; gap:10px; flex-shrink:0 }
+.mode-badge { display:inline-flex; align-items:center; padding:4px 10px; border-radius:999px; font-size:12px; font-weight:500; white-space:nowrap; border:1px solid #d5cab6; background:#f3ede0; color:#5a5143 }
+.mode-badge.is-demo { border-color:#d8b3a6; background:#faece4; color:#8d3522 }
+.mode-switch { display:inline-flex; align-items:center; gap:5px; min-height:36px; padding:0 12px; border-radius:6px; font-size:13px; font-weight:500; white-space:nowrap; text-decoration:none; color:var(--pine); border:1px solid #b8c7b7; background:#f4f7f1 }
+.mode-switch:hover { background:#e1e8df }
+.mode-switch-primary { color:#fffdf7; border-color:var(--pine); background:var(--pine) }
+.mode-switch-primary:hover { background:#1f4438 }
+.mode-banner { display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap; padding:12px 16px; margin-bottom:18px; border-radius:10px; border:1px solid #cfd8cc; border-left:3px solid var(--pine); background:#f3f6ef }
+.mode-banner.is-demo { border-color:#e2c6ba; border-left-color:var(--red); background:#fbf1ea }
+.mode-banner p { margin:0; flex:1; min-width:220px; font-size:13px; line-height:1.6; color:#3d3a31 }
+.mode-banner p strong { font-weight:600; color:#29271f }
+.mode-banner.is-demo p strong { color:#853721 }
+.mode-banner p small { display:block; margin-top:2px; font-size:12px; color:#5d584b }
+.mode-banner a { display:inline-flex; align-items:center; gap:5px; min-height:36px; padding:0 12px; border-radius:6px; font-size:13px; font-weight:500; text-decoration:none; white-space:nowrap; color:var(--pine); border:1px solid #9eb19f; background:#fffdf7 }
+.mode-banner a:hover { background:#e1e8df }
+.mode-banner.is-demo a { color:#fffdf7; border-color:var(--pine); background:var(--pine) }
+.mode-banner.is-demo a:hover { background:#1f4438 }
+.sample-bar { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin:8px 0 12px; padding:10px 14px; border-radius:8px; border:1px dashed #c8beac; background:#faf6ec }
+.sample-bar small { flex:1; min-width:200px; line-height:1.5; color:#5a5244 }
+.sample-bar button { flex-shrink:0; min-height:40px }
 .mobile-tools, .mobile-source { display:none }
 .shelf {
   position:sticky; top:var(--bar); height:calc(100dvh - var(--bar)); overflow:auto;
@@ -160,15 +180,20 @@ body:has(.ai-sheet[open]) { overflow:hidden }
   .mobile-source blockquote { background:#edf1e7; font-size:15px; white-space:pre-wrap }
 }
 @media(max-width:800px) {
-  .atelier { --bar:108px }
-  .desk-header { display:grid; grid-template-columns:auto 1fr auto auto; grid-template-rows:60px 48px; gap:0 10px; padding:0 14px }
+  .atelier { --bar:148px }
+  .desk-header { display:grid; grid-template-columns:auto 1fr auto; grid-template-rows:56px 46px 44px; gap:0 10px; padding:0 12px }
   .brand { padding:0; font-size:20px; gap:5px }
   .brand img { width:30px }
-  .ai-link { grid-column:4; padding:0 7px; gap:4px; font-size:13px }
-  .test-tag { font-size:11px }
-  .mobile-tools { font-size:13px }
+  .ai-link { grid-column:3; grid-row:1; padding:0 8px; gap:4px; font-size:13px; min-height:40px }
+  .mode-actions { grid-column:1/-1; grid-row:3; justify-content:space-between; gap:8px; border-top:1px dotted #d9d0c0; padding:4px 0 }
+  .mode-badge { font-size:11px; padding:3px 8px }
+  .mode-switch { font-size:12px; min-height:34px; padding:0 10px; margin-left:auto }
+  .mobile-tools { font-size:13px; grid-column:2; grid-row:1; justify-self:start }
   .desk-header nav { grid-column:1/-1; grid-row:2; gap:14px; justify-content:space-between; width:100% }
   .desk-header nav button { gap:6px }
+  .mode-banner { padding:10px 12px }
+  .mode-banner a { width:100%; justify-content:center; min-height:40px }
+  .sample-bar button { width:100% }
   .desk-main { padding:20px 14px 48px }
   .atelier h1 { font-size:24px; margin-bottom:16px }
   .atelier h2 { font-size:17px }

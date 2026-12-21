@@ -10,7 +10,9 @@ import type { DocumentDto, EstimateDto, JobDto, KnowledgePointDto } from "../typ
 import { DEFAULT_CONFIG, PUBLIC_LIMITS, totalQuestions, type QuestionConfig } from "./model";
 import { planScope } from "./scope";
 import { MaterialScope } from "./MaterialScope";
+import { SAMPLE_DOC_NAME, createSampleDocumentFile } from "./sampleDoc";
 import { coverage, labels, types } from "./selection";
+import { DEMO_ENTRY_HREF, PRODUCTION_ENTRY_HREF, getPublicStorageKeys } from "./storageKeys";
 import { blank, describeRange, draftLabel, navigate, problem, sameDraft, switchDraft, type Draft, type Selection } from "./workflow";
 
 interface Shared {
@@ -84,6 +86,19 @@ export function Prepare({ draft, setDraft, documents, refreshDocuments, configur
       await refreshDocuments();
     });
   }
+  function loadSample() {
+    const existing = documents.find(doc => doc.original_name === SAMPLE_DOC_NAME && doc.parse_status === "ready");
+    if (existing) {
+      setDraft(d => (d.ids.includes(existing.id) ? d : { ...d, ids: [...d.ids, existing.id] }));
+      return;
+    }
+    void run(async () => {
+      const file = await createSampleDocumentFile();
+      const result = await api.uploadDocuments([file]);
+      setDraft(d => ({ ...d, ids: [...d.ids, ...result.items.map(i => i.document.id)] }));
+      await refreshDocuments();
+    });
+  }
   function start() {
     if (!authorized) return configure();
     void run(async () => {
@@ -96,6 +111,13 @@ export function Prepare({ draft, setDraft, documents, refreshDocuments, configur
   }
   return <div className="prepare-body">
     <h1>准备出卷</h1>
+    {isPublicMockAi ? <div className="mode-banner is-demo" role="status">
+      <p>当前为<strong>免 Key 模拟体验版</strong>：内置模拟出题，无需 API Key，体验数据与正式版独立隔离。</p>
+      <a href={PRODUCTION_ENTRY_HREF}>使用自带 Key 正式版<Icon name="arrowRight" size={14} /></a>
+    </div> : !authorized && <div className="mode-banner">
+      <p><strong>第一次来？先免 Key 体验完整流程</strong><small>内置示例文档与模拟出题，无需填写 API Key，数据与正式版独立隔离；也可直接配置 Key 真实使用。</small></p>
+      <a href={DEMO_ENTRY_HREF}>先免 Key 体验完整流程<Icon name="arrowRight" size={14} /></a>
+    </div>}
     <div className="paper">
       {[draft.saved, draft.older].map((item, i) => item && <div className="line mb-4" key={i}>
         <small id={"draft-" + i} className="min-w-40 flex-1">{draftLabel(item, documents)}</small>
@@ -113,6 +135,12 @@ export function Prepare({ draft, setDraft, documents, refreshDocuments, configur
         <Icon name="upload" size={23} /><b>选择文档或拖到这里</b>
         <small>文字版 PDF / DOCX · 每次最多 3 份 · 单份 15 MB</small>
       </button>
+      {isPublicMockAi && <div className="sample-bar">
+        <small>没有现成文档？一键载入内置示例（{SAMPLE_DOC_NAME}），直接体验出题、审校与导出双 Word。</small>
+        <Button variant="secondary" disabled={busy || parsing} onClick={loadSample}>
+          <Icon name="book" size={15} />载入内置示例文档
+        </Button>
+      </div>}
       {plan.full && <p className="scope-note">每次最多抽取 24,000 字符，只取完整文本块。{chosen.length > 1
         ? "按下方顺序抽取。可缩小前一份范围，或让后面的材料优先。"
         : "可调整起始块，改用后面的内容。"}</p>}
@@ -149,14 +177,14 @@ export function Prepare({ draft, setDraft, documents, refreshDocuments, configur
           {estimate && valid(config) && <small>预计输入 {estimate.estimated_input_tokens} tokens（抽取 {estimate.extraction_input_tokens}，生成约 {estimate.generation_input_tokens}）<br />
             生成输入按每题 {PUBLIC_LIMITS.estimatedGenerationInputPerQuestion} tokens 粗估，随原文而变。<br />
             输出约 {estimate.estimated_output_tokens} tokens。均不含重试与修复。<br /></small>}</>}
-          <small>{authorized ? (isPublicMockAi ? "本地模拟 · 不产生费用" : profiles[0]?.model + " · 已授权") : "先配置 AI 并确认发送范围，已填内容会保留。"}</small>
+          <small>{authorized ? (isPublicMockAi ? "本地模拟 · 不产生费用" : profiles[0]?.model + " · 已授权") : (isPublicMockAi ? "本地模拟 · 无需 API Key，点右侧确认后即可开始。" : "先配置 AI 并确认发送范围，已填内容会保留。")}</small>
         </div>
         <Button loading={busy} disabled={authorized && (!selected.length || plan.blocked || !!estimateError || parsing || !valid(config))} onClick={start}>
           {!authorized ? "配置 AI 服务" : manual ? "抽取考点" : "一键出卷"}<Icon name="arrowRight" size={16} />
         </Button>
       </div>
     </div>
-    <p className="footnote">在此浏览器解析和保存，每次最多抽取 24,000 字符。{isPublicMockAi ? "测试模式仅使用本地模拟数据。" : "任务文本直发所选服务商，费用由你的账户结算。"}</p>
+    <p className="footnote">在此浏览器解析和保存，每次最多抽取 24,000 字符。{isPublicMockAi ? "免 Key 模拟体验版仅使用本地模拟数据，与正式版数据完全隔离。" : "任务文本直发所选服务商，费用由你的账户结算。"}</p>
     <ConfirmDialog open={!!remove} title={remove?.impact.can_delete ? "删除文档" : "文档仍有引用"}
       description={remove && <p>{remove.doc.original_name} · {remove.impact.message} {formatImpactCounts(remove.impact.counts)}</p>}
       showConfirm={remove?.impact.can_delete} confirmLabel="确认删除" loading={busy}
@@ -194,7 +222,7 @@ export function Task({ id, documents, draft, openDraft, authorized, configure }:
           setPoints(result.items);
           setConfig(current.question_config ?? DEFAULT_CONFIG);
           try {
-            const edited = JSON.parse(sessionStorage.getItem("point-counts:" + id) ?? "null");
+            const edited = JSON.parse(sessionStorage.getItem(getPublicStorageKeys().pointCountsPrefix + id) ?? "null");
             if (edited && valid(edited)) setConfig(edited);
           } catch { /* 按原任务快照恢复 */ }
         }
@@ -268,7 +296,7 @@ export function Task({ id, documents, draft, openDraft, authorized, configure }:
       </> : <>
         <Counts config={config} change={value => {
           setConfig(value);
-          try { sessionStorage.setItem("point-counts:" + id, JSON.stringify(value)); } catch { /* 内存草稿仍可用 */ }
+          try { sessionStorage.setItem(getPublicStorageKeys().pointCountsPrefix + id, JSON.stringify(value)); } catch { /* 内存草稿仍可用 */ }
         }} />
         <div className="line">
           <strong>已选 {selected.length} / {points.length} 个考点</strong>

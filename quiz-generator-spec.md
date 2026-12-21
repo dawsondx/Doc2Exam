@@ -46,6 +46,24 @@
 5. **工作台交互与授权一致性**：存在 `probe_error` 时，AI 配置抽屉默认展开编辑/重测表单且不展示就绪主按钮；复核页「重新生成」「继续补题」按钮统一按 `authorized` 控制可用态。单题重生成进行中时，同卷其他题卡全部写操作禁用；复核页存在未保存编辑时，点击顶栏、侧栏、导出按钮、触发浏览器前进/后退（`hashchange`）、点击「继续补题」（发请求前）以及切换状态筛选标签（卸载编辑题卡前）均弹出应用内确认弹窗，取消则保留原页面、筛选与编辑内容。侧栏点击文档改走 `openDraft` 保留备用草稿并清理无关范围；`fillMissing` 与 `regenerateQuestion` 创建任务前同步校验当前有效 `consentId`。
 6. **桌面端后端契约同步**：桌面端 `fill_missing` 将 `review_state == "rejected"` 纳入缺失槽位条件并在生成执行中重新生成驳回题（对齐 4.3）；`generation_job.run()` 在 `mode == "regenerate"` 且 `config_snapshot.question_ids` 非空时，仅释放并重生成目标题目槽位，同卷其余槽位（无论 `approved`/`rejected`/`unreviewed`）一律固定保留不改写其内容、版本或 `review_state`（对齐 13.5）。同步阶段 A 的全角问号 `？` 校验、`OPTIONS_LENGTH_IMBALANCE` 降级为 `warning`、人工编辑判断题解除 `target_answer` 锁定，以及题目版防泄露只拦截答案侧结构化标签与答案侧专属 `SENTINEL-` 标记。
 
+### 阶段 B 补充 · 线上双模式体验入口与同源隔离
+
+1. **单站点双静态入口布局**：`npm run build:site`（及 `.github/workflows/deploy-pages.yml`）构建统一的 `site-dist/`，均基于相对路径 `base: "./"`：
+   - `site-dist/` 根目录：自带 Key 正式版（`--mode public`，`VITE_PUBLIC_MODE=1`），保留 `site-dist/CNAME`（`doc2exam.dawsondx.top`）。
+   - `site-dist/demo/` 子目录：免 Key 模拟体验版（`--mode publicmock`，`VITE_PUBLIC_MODE=1`、`VITE_PUBLIC_MOCK_AI=1`）。构建后不得在 `site-dist/demo/` 中残留 `CNAME` 或旧八步演示模式多余的 `demo/` 子目录资产。
+   - `site-dist/` 无论部署于 `https://doc2exam.dawsondx.top/` 还是本地任意静态 HTTP 服务器根目录，`/` 与 `/demo/` 的 JS/CSS/Worker/字体/图标与双向相对链接均应正常加载（HTTP 200）。
+   - `npm run build:site:mock` 保留独立模拟站构建能力；桌面端构建（`npm run build`）不受影响。
+2. **同源浏览器存储完全隔离**：`/` 与 `/demo/` 处于同一浏览器源，所有浏览器持久化键按 `isPublicMockAi` 严格隔离，通过单一配置源 `storageKeys.ts` 统一提供：
+   - **正式版（`public`）**（保持既有键名不变，不破坏存量用户数据）：IndexedDB `ai-quiz-public`；`localStorage` / `sessionStorage` 键 `ai-quiz-byok-settings`、`ai-quiz-byok-key`、`ai-quiz-byok-probe`；会话草稿键 `tiyin-draft` 与考点计数前缀 `point-counts:`。
+   - **免 Key 模拟体验版（`publicmock`）**：IndexedDB `ai-quiz-public-demo`；`localStorage` / `sessionStorage` 键 `ai-quiz-demo-byok-settings`、`ai-quiz-demo-byok-key`、`ai-quiz-demo-byok-probe`；会话草稿键 `tiyin-demo-draft` 与考点计数前缀 `demo-point-counts:`。
+   - 模拟体验版的任何操作（载入示例、授权、出题、审校、导出）均不得读取、覆盖或污染正式版的文档、历史试卷、BYOK API Key 或授权状态。
+3. **直观的双向入口与免门槛示例体验**：
+   - **自带 Key 正式版（`/`）**：顶栏提供克制的「免 Key 模拟体验」入口链接（指向 `./demo/#/prepare`）；准备页未完成 AI 配置授权时展示清晰的「先免 Key 体验完整流程 →」引导（保留「配置 AI 服务」主路径）；AI 配置抽屉未配置时附轻量化直达模拟版链接。
+   - **免 Key 模拟体验版（`/demo/`）**：顶栏与准备页清晰标识「免 Key 模拟体验版（内置模拟出题，无需 API Key，数据与正式版独立隔离）」，并提供一键返回正式版的「使用自带 Key 正式版 →」入口（指向 `../#/prepare`）。
+   - **内置示例文档（仅 `publicmock` 模式）**：准备页提供「载入内置示例文档」按钮，在浏览器本地实时生成结构完整的虚构中文制度 `.docx`（含章节标题、正文段落与表格行）并走真实 `uploadDocuments` + Mammoth 解析链路，支持用户一键走通出题 → 审校 → 导出双 Word 全流程；已存在同名就绪文档时直接勾选复用而不重复新增。用户仍可随时上传自己的 PDF/DOCX 体验。
+   - **桌面端隔离**：无 `VITE_PUBLIC_MODE` 的桌面端构建与旧版八步演示模式不渲染上述公开站双模式跳转入口或内置示例按钮。
+4. **CI 与验证契约**：`deploy-pages.yml` 构建后校验 `site-dist/index.html`、`site-dist/CNAME`、`site-dist/demo/index.html` 均存在且 `site-dist/demo/CNAME` 不存在。单元测试须覆盖存储键隔离、示例文档生成与解析出题校验、桌面端不渲染跳转入口；Playwright 公开版 E2E 须针对 `site-dist/` 联合静态服务实测 `/` ↔ `/demo/` 双向跳转、完整模拟流程与正式版存储零污染。
+
 ### A. 产品形态与主流程方向
 
 1. **主推进形态切换为公开 BYOK 网页版**：

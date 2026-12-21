@@ -2,6 +2,7 @@ import type { BlockRange, BlockRanges, DocumentDto } from "../types/api";
 import { ApiError } from "../api/client";
 import { DEFAULT_CONFIG, type QuestionConfig } from "./model";
 import { types } from "./selection";
+import { getPublicStorageKeys } from "./storageKeys";
 
 export function problem(error: unknown) {
   return error instanceof ApiError ? [error.message, error.action].join(" ") : "操作失败，请刷新后重试。";
@@ -65,7 +66,7 @@ export function switchDraft(draft: Draft, target: Selection, documents: Document
 
 export function readDraft(): Draft {
   try {
-    const draft = JSON.parse(sessionStorage.getItem("tiyin-draft") ?? "null") as Draft | null;
+    const draft = JSON.parse(sessionStorage.getItem(getPublicStorageKeys().draft) ?? "null") as Draft | null;
     if (draft && Array.isArray(draft.ids) && types.every(type => Number.isFinite(draft.config[type]))) return draft;
   } catch { /* 受限浏览器仅保留内存草稿 */ }
   return blank;

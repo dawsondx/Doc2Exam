@@ -1,4 +1,5 @@
 import { isPublicMockAi } from "../demo/mode";
+import { getPublicStorageKeys } from "./storageKeys";
 import {
   EngineError,
   PUBLIC_LIMITS,
@@ -118,9 +119,6 @@ export interface ByokInput extends ByokSettings {
   api_key: string;
 }
 
-const SETTINGS_KEY = "ai-quiz-byok-settings";
-const SECRET_KEY = "ai-quiz-byok-key";
-const PROBE_KEY = "ai-quiz-byok-probe";
 const DEFAULT_PRESET = PROVIDER_PRESETS[0];
 
 let memorySettings: ByokSettings | null = null;
@@ -177,7 +175,7 @@ function isProtocol(value: unknown): value is AiProtocol {
 
 export function getByokSettings(): ByokSettings {
   if (memorySettings) return { ...memorySettings };
-  const raw = readStorage(true, SETTINGS_KEY);
+  const raw = readStorage(true, getPublicStorageKeys().byokSettings);
   if (!raw) return defaultSettings();
   try {
     const parsed = JSON.parse(raw) as Partial<ByokSettings> | null;
@@ -197,7 +195,7 @@ export function getByokSettings(): ByokSettings {
 
 function getKey(settings: ByokSettings): string {
   if (memoryKey) return memoryKey;
-  return readStorage(settings.remember, SECRET_KEY) ?? "";
+  return readStorage(settings.remember, getPublicStorageKeys().byokSecret) ?? "";
 }
 
 function maskKey(key: string): string {
@@ -230,7 +228,7 @@ interface ProbeRecord {
 }
 
 function readProbeRecord(): ProbeRecord | null {
-  const raw = readStorage(true, PROBE_KEY);
+  const raw = readStorage(true, getPublicStorageKeys().byokProbe);
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<ProbeRecord> | null;
@@ -246,7 +244,7 @@ function readProbeRecord(): ProbeRecord | null {
 }
 
 function writeProbeRecord(record: ProbeRecord | null) {
-  writeStorage(true, PROBE_KEY, record ? JSON.stringify(record) : null);
+  writeStorage(true, getPublicStorageKeys().byokProbe, record ? JSON.stringify(record) : null);
 }
 
 function normalizedBaseForComparison(raw: string): string {
@@ -381,17 +379,19 @@ export function saveByokConfig(input: ByokInput): ByokStatus {
   };
   memorySettings = settings;
   memoryKey = api_key;
-  writeStorage(true, SETTINGS_KEY, JSON.stringify(settings));
-  writeStorage(true, SECRET_KEY, settings.remember ? api_key : null);
-  writeStorage(false, SECRET_KEY, settings.remember ? null : api_key);
+  const keys = getPublicStorageKeys();
+  writeStorage(true, keys.byokSettings, JSON.stringify(settings));
+  writeStorage(true, keys.byokSecret, settings.remember ? api_key : null);
+  writeStorage(false, keys.byokSecret, settings.remember ? null : api_key);
   writeProbeRecord(null);
   return getByokStatus();
 }
 
 export function clearByokKey(): ByokStatus {
   memoryKey = "";
-  writeStorage(true, SECRET_KEY, null);
-  writeStorage(false, SECRET_KEY, null);
+  const keys = getPublicStorageKeys();
+  writeStorage(true, keys.byokSecret, null);
+  writeStorage(false, keys.byokSecret, null);
   writeProbeRecord(null);
   return getByokStatus();
 }
@@ -399,9 +399,10 @@ export function clearByokKey(): ByokStatus {
 export function resetByok(): ByokStatus {
   memorySettings = null;
   memoryKey = "";
-  writeStorage(true, SETTINGS_KEY, null);
-  writeStorage(true, SECRET_KEY, null);
-  writeStorage(false, SECRET_KEY, null);
+  const keys = getPublicStorageKeys();
+  writeStorage(true, keys.byokSettings, null);
+  writeStorage(true, keys.byokSecret, null);
+  writeStorage(false, keys.byokSecret, null);
   writeProbeRecord(null);
   return getByokStatus();
 }

@@ -1,10 +1,14 @@
 import { emptyState, nowIso, type ExportFileRecord, type PublicState } from "./model";
+import { getPublicStorageKeys } from "./storageKeys";
 
-const DB_NAME = "ai-quiz-public";
 const DB_VERSION = 2;
 const STORE_NAME = "workspace";
 const BLOB_STORE_NAME = "export_blobs";
 const KEY = "state";
+
+export function getPublicDbName(): string {
+  return getPublicStorageKeys().dbName;
+}
 
 export interface PersistErrorInfo {
   code: string;
@@ -152,7 +156,7 @@ function openDbWithStatus(): Promise<OpenDbResult> {
   dbPromise = new Promise<OpenDbResult>((resolve) => {
     let settled = false;
     try {
-      const request = indexedDB.open(DB_NAME, DB_VERSION);
+      const request = indexedDB.open(getPublicDbName(), DB_VERSION);
       request.onupgradeneeded = () => {
         const db = request.result;
         if (!db.objectStoreNames.contains(STORE_NAME)) db.createObjectStore(STORE_NAME);

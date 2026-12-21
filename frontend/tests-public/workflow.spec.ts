@@ -5,7 +5,7 @@ import type { PublicState } from "../src/public/model";
 // 重建退出时保留在 IndexedDB 的未完成任务，刷新走真实恢复逻辑。
 async function interrupt(page: Page, type: "extraction" | "generation") {
   await page.evaluate((type) => new Promise<void>((resolve, reject) => {
-    const open = indexedDB.open("ai-quiz-public");
+    const open = indexedDB.open("ai-quiz-public-demo");
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
       const db = open.result;

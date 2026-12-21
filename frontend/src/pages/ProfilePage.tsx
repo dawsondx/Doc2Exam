@@ -15,6 +15,7 @@ import {
   type ByokStatus,
 } from "../public/aiClient";
 import { EngineError, PUBLIC_LIMITS, PUBLIC_PROFILE_ID } from "../public/model";
+import { DEMO_ENTRY_HREF } from "../public/storageKeys";
 import { useWorkflow } from "../store";
 import { useToast } from "../components/ui/toast";
 import { Badge, Card, Input, Label, Select } from "../components/ui/primitives";
@@ -221,6 +222,17 @@ export function PublicProfilePage({ close }: { close?: () => void }) {
   return (
     <section className="space-y-8" aria-labelledby="profile-title">
       <p className="text-sm">浏览器用你的 Key 直连服务商，按服务商价格结算。测试连接仅发送测试内容。</p>
+      {!status.mock && !ready && (
+        <p className="text-xs leading-5 text-[var(--color-muted)]">
+          暂时不想填 Key？{" "}
+          <a
+            className="font-medium text-[var(--color-accent)] underline underline-offset-4"
+            href={DEMO_ENTRY_HREF}
+          >
+            先前往免 Key 模拟体验版 →
+          </a>
+        </p>
+      )}
       {status.mock && (
         <Notice tone="info" title="本地模拟 AI 模式">
           当前构建使用本地模拟结果，不会访问网络，也不需要填写 Key。该模式仅用于界面与流程验证。
