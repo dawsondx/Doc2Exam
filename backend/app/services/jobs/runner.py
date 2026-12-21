@@ -253,20 +253,6 @@ def resume_allowed(job_id: str) -> bool:
         session.close()
 
 
-def pending_units(job_id: str) -> list[JobUnit]:
-    session = get_session_factory()()
-    try:
-        return list(
-            session.query(JobUnit)
-            .filter(JobUnit.job_id == job_id)
-            .filter(JobUnit.status != UnitStatus.done)
-            .order_by(JobUnit.id)
-            .all()
-        )
-    finally:
-        session.close()
-
-
 def upsert_unit(
     job_id: str,
     unit_key: str,

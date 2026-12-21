@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import * as api from "../api/endpoints";
 import { ApiError } from "../api/client";
-import { isPublicMode } from "../demo/mode";
 import { useWorkflow } from "../store";
 import { useToast } from "../components/ui/toast";
 import { Badge, Card } from "../components/ui/primitives";
@@ -160,11 +159,7 @@ export function ExportPage() {
         step={8}
         kicker="导出与历史"
         title="导出与历史"
-        description={
-          isPublicMode
-            ? "达到配置题数且全部题目通过校验与人工复核后，在浏览器中生成题目版和答案版 Word。试卷与导出记录只保存在当前浏览器，可随时重新生成。"
-            : "达到配置题数且全部题目通过校验与人工复核后，一次生成题目版和答案版 Word。每次导出都会保留批次记录，可随时重新生成。"
-        }
+        description="达到配置题数且全部题目通过校验与人工复核后，一次生成题目版和答案版 Word。每次导出都会保留批次记录，可随时重新生成。"
         aside={
           <div className="ui-folio">
             <Stat label="历史记录" value={history.length} unit="份" />

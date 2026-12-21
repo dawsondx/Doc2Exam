@@ -18,11 +18,6 @@ class ListEnvelope[T](BaseModel):
     page_size: int = DEFAULT_PAGE_SIZE
 
 
-def paginate[T](items: list[T], total: int, page: int,
-                page_size: int) -> ListEnvelope[T]:
-    return ListEnvelope(items=items, total=total, page=page, page_size=page_size)
-
-
 def normalize_paging(page: int | None, page_size: int | None) -> tuple[int, int]:
     p = max(1, page or 1)
     ps = min(MAX_PAGE_SIZE, max(1, page_size or DEFAULT_PAGE_SIZE))

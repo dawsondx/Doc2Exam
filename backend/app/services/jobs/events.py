@@ -97,21 +97,6 @@ class JobEventBus:
 bus = JobEventBus()
 
 
-def next_sequence(job_id: str) -> int:
-    session = get_session_factory()()
-    try:
-        current = (
-            session.execute(
-                select(JobEvent.sequence).where(JobEvent.job_id == job_id).order_by(
-                    JobEvent.sequence.desc()
-                ).limit(1)
-            ).scalar_one_or_none()
-        )
-        return (current or 0) + 1
-    finally:
-        session.close()
-
-
 def _retry_write[T](operation: Callable[[Session], T], *, attempts: int = 20,
                     delay: float = 0.25) -> T:
     """重试整个写操作(重新执行),覆盖 SQLite 并发锁。"""

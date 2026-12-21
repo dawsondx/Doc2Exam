@@ -81,16 +81,6 @@ def error_body(code: str, request_id: str | None = None) -> dict[str, Any]:
     }
 
 
-def error_response(
-    status_code: int,
-    code: str,
-    request_id: str | None = None,
-    headers: dict[str, str] | None = None,
-) -> JSONResponse:
-    return JSONResponse(status_code=status_code, content=error_body(code, request_id),
-                        headers=headers)
-
-
 async def api_error_handler(_request: Request, exc: ApiError) -> JSONResponse:
     return JSONResponse(
         status_code=exc.status_code,

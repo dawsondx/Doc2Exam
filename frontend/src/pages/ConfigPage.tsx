@@ -1,7 +1,5 @@
 import { useEffect, useState } from "react";
 import * as api from "../api/endpoints";
-import { isPublicMode } from "../demo/mode";
-import { PUBLIC_LIMITS } from "../public/model";
 import { useWorkflow } from "../store";
 import { Badge, Card, Input, Label } from "../components/ui/primitives";
 import { Button } from "../components/ui/button";
@@ -24,8 +22,8 @@ export function ConfigPage() {
   const [checking, setChecking] = useState(false);
 
   const total = questionConfig.single_choice + questionConfig.true_false + questionConfig.fill_blank;
-  const maxTotal = isPublicMode ? PUBLIC_LIMITS.maxQuestions : 200;
-  const maxPerType = isPublicMode ? PUBLIC_LIMITS.maxPerType : 100;
+  const maxTotal = 200;
+  const maxPerType = 100;
   const valid = total >= 1 && total <= maxTotal;
 
   useEffect(() => {
@@ -64,11 +62,7 @@ export function ConfigPage() {
         step={3}
         kicker="配置题目"
         title="配置题型与数量"
-        description={
-          isPublicMode
-            ? "公共体验每种题型 0–15 题，总题数 1–30。系统会为每题保留独立的固定槽位，生成失败时按槽位补位。"
-            : "三种题型各 0–100 题，总题数 1–200。系统会为每题保留独立的固定槽位，生成失败时按槽位补位。"
-        }
+        description="三种题型各 0–100 题，总题数 1–200。系统会为每题保留独立的固定槽位，生成失败时按槽位补位。"
         aside={
           <div className="ui-folio">
             <Stat

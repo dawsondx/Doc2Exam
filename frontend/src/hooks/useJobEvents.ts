@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { isDemoMode, isPublicMode } from "../demo/mode";
 import type { JobEventPayload } from "../types/api";
 
 export interface UseJobEventsResult {
@@ -22,12 +21,6 @@ export function useJobEvents(jobId: string | null, restart = 0): UseJobEventsRes
       return;
     }
     setEvents([]);
-
-    if (isDemoMode || isPublicMode) {
-      // 纯浏览器引擎没有 SSE 端点，任务进度由页面轮询 /api/jobs 获取。
-      setConnected(true);
-      return;
-    }
 
     const source = new EventSource(`/api/jobs/${jobId}/events`);
     source.onopen = () => setConnected(true);

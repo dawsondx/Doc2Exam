@@ -52,10 +52,6 @@ logger = logging.getLogger("ai_quiz")
 QUESTION_TYPE_VALUES = ("single_choice", "true_false", "fill_blank")
 
 
-class GenerationError(ApiError):
-    pass
-
-
 def _validate_question_config(question_config: dict[str, int]) -> int:
     total = 0
     for key in QUESTION_TYPE_VALUES:

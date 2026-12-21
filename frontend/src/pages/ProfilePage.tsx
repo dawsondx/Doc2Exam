@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import * as api from "../api/endpoints";
 import { ApiError } from "../api/client";
-import { isPublicMode } from "../demo/mode";
 import {
   PROVIDER_PRESETS,
   PROTOCOL_LABELS,
@@ -56,10 +55,6 @@ function CapabilityRow({ label, value }: { label: string; value: string | boolea
       <Badge tone={tone as "success" | "danger" | "neutral"}>{text}</Badge>
     </div>
   );
-}
-
-export function ProfilePage() {
-  return isPublicMode ? <PublicProfilePage /> : <PrivateProfilePage />;
 }
 
 interface ByokForm extends ByokSettings {
@@ -472,7 +467,7 @@ export function PublicProfilePage({ close }: { close?: () => void }) {
   );
 }
 
-function PrivateProfilePage() {
+export function ProfilePage() {
   const {
     documents, selectedDocumentIds,
     profiles, refreshProfiles, activeProfileId, setActiveProfileId,

@@ -1,6 +1,5 @@
 import { useEffect, useRef } from "react";
 import brandSeal from "../assets/brand-ti-seal.svg";
-import { isDemoMode, isPublicMode } from "../demo/mode";
 import { STEPS, useWorkflow } from "../store";
 import { Icon } from "./ui/icons";
 
@@ -142,38 +141,28 @@ function MobileStepNav() {
 }
 
 function SideNote({ mockMode }: { mockMode: boolean }) {
-  const title = isDemoMode
-    ? "交互演示环境"
-    : isPublicMode
-      ? "自带 Key 体验"
-      : mockMode
-        ? "测试模式"
-        : "本地优先";
+  const title = mockMode ? "测试模式" : "本地优先";
 
   return (
     <div className="mt-10 border-t border-[var(--color-rule-strong)] pt-4">
       <div className="flex items-baseline justify-between">
         <span className="eyebrow">Colophon</span>
         <span className="font-[family-name:var(--font-outlier)] text-[8px] tracking-[0.16em] text-[var(--color-muted)]">
-          {isDemoMode ? "DEMO" : isPublicMode ? "BYOK" : "LOCAL"}
+          LOCAL
         </span>
       </div>
       <p className="mt-2.5 font-[family-name:var(--font-display)] text-[14px] font-semibold tracking-[-0.01em] text-[var(--color-ink)]">
         {title}
       </p>
       <p className="mt-1.5 text-[11px] leading-[1.9] text-[var(--color-muted)]">
-        {isDemoMode
-          ? "页面使用内置示例数据，所有操作只发生在浏览器内存中，刷新后自动重置。真实文档解析与 AI 调用保留在桌面版。"
-          : isPublicMode
-            ? "文档与题目只保存在你的浏览器；AI 请求由浏览器直接发往你选择的服务商，Key 不会上传到本站，费用由你的服务商账户结算。"
-            : mockMode
-              ? "AI 调用使用本地 Mock，不访问网络，适合检查完整流程。"
-              : "原始文档、题目与导出只写入本机 data 目录；API Key 保存在系统凭据管理器。"}
+        {mockMode
+          ? "AI 调用使用本地 Mock，不访问网络，适合检查完整流程。"
+          : "原始文档、题目与导出只写入本机 data 目录；API Key 保存在系统凭据管理器。"}
       </p>
       <div className="mt-3 flex items-center gap-2 border-t border-dotted border-[var(--color-rule)] pt-3">
         <span className="size-[5px] shrink-0 bg-[var(--color-accent)]" />
         <span className="font-[family-name:var(--font-outlier)] text-[8px] tracking-[0.16em] text-[var(--color-muted)]">
-          {isDemoMode ? "SAMPLE DATA · RESETS ON RELOAD" : isPublicMode ? "KEY STAYS IN THIS BROWSER" : "DATA STAYS LOCAL"}
+          DATA STAYS LOCAL
         </span>
       </div>
     </div>
@@ -227,14 +216,8 @@ export function AppShell({
   mockMode: boolean;
 }) {
   const { goto } = useWorkflow();
-  const modeLabel = isDemoMode
-    ? "交互演示 · 示例数据"
-    : isPublicMode
-      ? "自带 Key · 浏览器直连"
-      : mockMode
-        ? "测试模式 · Mock AI"
-        : "本地运行 · 数据不出机";
-  const modeShort = isDemoMode ? "演示" : isPublicMode ? "BYOK" : mockMode ? "Mock" : "本地";
+  const modeLabel = mockMode ? "测试模式 · Mock AI" : "本地运行 · 数据不出机";
+  const modeShort = mockMode ? "Mock" : "本地";
 
   return (
     <div className="flex min-h-dvh flex-col">
@@ -260,9 +243,7 @@ export function AppShell({
             <span className="inline-flex items-center gap-2 font-[family-name:var(--font-outlier)] text-[9px] tracking-[0.12em] text-[var(--color-muted)]">
               <span
                 aria-hidden="true"
-                className={
-                  "size-[5px] " + (isDemoMode ? "bg-[var(--color-accent)]" : "bg-[var(--color-success)]")
-                }
+                className="size-[5px] bg-[var(--color-success)]"
               />
               <span className="sm:hidden">{modeShort}</span>
               <span className="hidden sm:inline">{modeLabel}</span>
@@ -295,11 +276,7 @@ export function AppShell({
               纸上学问，题上有据。
             </p>
             <p className="font-[family-name:var(--font-outlier)] text-[8px] tracking-[0.18em] text-[var(--color-muted)]">
-              {isDemoMode
-                ? "AI QUIZ ATELIER · VOL. 01 · DEMO"
-                : isPublicMode
-                  ? "AI QUIZ ATELIER · VOL. 01 · BYOK"
-                  : "AI QUIZ ATELIER · VOL. 01 · LOCAL"}
+              AI QUIZ ATELIER · VOL. 01 · LOCAL
             </p>
           </div>
         </div>

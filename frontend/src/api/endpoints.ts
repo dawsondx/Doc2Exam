@@ -12,8 +12,6 @@ import type {
   QuestionDto,
 } from "../types/api";
 
-export const getHealth = () => apiGet<{ status: string; app: string; version: string }>("/api/health");
-
 export const listDocuments = () => apiGet<ListEnvelope<DocumentDto>>("/api/documents");
 export const getDocument = (id: string) => apiGet<DocumentDto>(`/api/documents/${id}`);
 export const uploadDocuments = (files: File[]) =>
@@ -60,7 +58,6 @@ export const estimate = (body: Record<string, unknown>) => apiPost<EstimateDto>(
 
 export const createExtractionJob = (body: Record<string, unknown>) =>
   apiPost<{ job_id: string }>("/api/extraction-jobs", body, true);
-export const getExtractionJob = (id: string) => apiGet<JobDto>(`/api/extraction-jobs/${id}`);
 export const listPoints = (jobId: string) =>
   apiGet<ListEnvelope<KnowledgePointDto>>(`/api/extraction-jobs/${jobId}/points`);
 export const setPointSelected = (id: string, selected: boolean) =>

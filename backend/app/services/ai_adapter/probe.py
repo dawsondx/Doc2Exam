@@ -12,7 +12,7 @@ from typing import Any
 from app import config
 from app.api.errors import ApiError
 from app.services import credentials
-from app.services.ai_adapter.client import AIClient, _raw_call, plain_call
+from app.services.ai_adapter.client import AIClient, _raw_call
 from app.services.profiles import mock_ai_enabled
 
 logger = logging.getLogger("ai_quiz")
@@ -179,27 +179,3 @@ async def _probe_generation(client: AIClient, profile, result: ProbeResult) -> N
     result.capabilities["tokenizer_known"] = any(
         profile.model.lower().startswith(p) for p in known_prefixes
     )
-
-
-async def test_connection_string() -> str:
-    """连接测试只发送内置固定字符串(规格 2.2)。"""
-    return config.CONNECTION_TEST_STRING
-
-
-async def connection_smoke(profile) -> str:  # type: ignore[no-untyped-def]
-    """纯文本最小生成:确认基本连通。"""
-    api_key = (
-        credentials.load_credential(profile.credential_key) if profile.credential_key else ""
-    )
-    client = AIClient(
-        base_url=profile.base_url,
-        model=profile.model,
-        api_key=api_key or "mock-key",
-        api_mode=profile.api_mode.value,
-        mock=mock_ai_enabled(),
-    )
-    try:
-        return await plain_call(client, "你是连接测试器。",
-                                f"原样返回这句话:{config.CONNECTION_TEST_STRING}")
-    finally:
-        await client.close()

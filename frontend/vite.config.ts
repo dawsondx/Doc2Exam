@@ -8,7 +8,6 @@ export default defineConfig({
   server: {
     proxy: {
       "/api": "http://127.0.0.1:8000",
-      "/functions/v1/app": "http://127.0.0.1:8000",
     },
   },
 });

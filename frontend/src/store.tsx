@@ -8,7 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import * as api from "./api/endpoints";
-import { isDemoMode, isPublicMode } from "./demo/mode";
+import { isPublicMode } from "./demo/mode";
 import type {
   AIProfileDto,
   DocumentDto,
@@ -86,9 +86,9 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
   const [activeProfileId, setActiveProfileId] = useState<string | null>(null);
   const [consentId, setConsentId] = useState<string | null>(null);
   const [questionConfig, setQuestionConfig] = useState<QuestionConfig>({
-    single_choice: isDemoMode ? 4 : isPublicMode ? 6 : 10,
-    true_false: isDemoMode ? 3 : isPublicMode ? 3 : 6,
-    fill_blank: isDemoMode ? 3 : isPublicMode ? 3 : 4,
+    single_choice: isPublicMode ? 6 : 10,
+    true_false: isPublicMode ? 3 : 6,
+    fill_blank: isPublicMode ? 3 : 4,
   });
   const [extractionJobId, setExtractionJobId] = useState<string | null>(null);
   const [generationJobId, setGenerationJobId] = useState<string | null>(null);
@@ -189,11 +189,9 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
           .filter((document) => quizDocumentNames.has(document.original_name))
           .map((document) => document.id);
         setSelectedDocumentIds(
-          isDemoMode && readyDocuments.length
-            ? readyDocuments.map((document) => document.id)
-            : matchingDocuments.length
-              ? matchingDocuments
-              : readyDocuments.slice(0, 1).map((d) => d.id),
+          matchingDocuments.length
+            ? matchingDocuments
+            : readyDocuments.slice(0, 1).map((d) => d.id),
         );
 
         const profile = profileData.items.find((item) => item.id === jobData.items.find(

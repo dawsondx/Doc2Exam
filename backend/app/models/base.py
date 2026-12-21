@@ -5,7 +5,7 @@ from __future__ import annotations
 import enum
 import uuid
 
-from sqlalchemy.orm import DeclarativeBase, Mapped
+from sqlalchemy.orm import DeclarativeBase
 
 
 def new_uuid() -> str:
@@ -103,7 +103,3 @@ class DeletionResourceType(enum.StrEnum):
     document = "document"
     quiz_record = "quiz_record"
     ai_profile = "ai_profile"
-
-
-class UuidPk(Mapped[str]):
-    """类型别名:36 字符 UUID 主键。"""

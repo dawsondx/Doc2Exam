@@ -34,10 +34,10 @@
 cd frontend
 npm.cmd ci
 npm.cmd run build:site
-npm.cmd run preview -- --outDir ../site-dist --host 127.0.0.1 --port 42739 --strictPort
+$env:PORT = "42739"; node scripts/serve-site.mjs
 ```
 
-保持窗口开启，访问 <http://127.0.0.1:42739/> 即可打开自带 Key 正式版，点击「免 Key 模拟体验」跳转到 <http://127.0.0.1:42739/demo/#/prepare> 确认顶栏显示 **「免 Key 模拟体验版」**。按 Ctrl+C 停止服务。若端口被占用，把命令和地址中的 `42739` 换成同一个空闲端口。
+保持窗口开启，访问 <http://127.0.0.1:42739/> 即可打开自带 Key 正式版，点击「免 Key 模拟体验」跳转到 <http://127.0.0.1:42739/demo/#/prepare>（直接访问 `/demo` 也会自动跳到 `/demo/`）确认顶栏显示 **「免 Key 模拟体验版」**。按 Ctrl+C 停止服务。若端口被占用，把命令和地址中的 `42739` 换成同一个空闲端口。
 
 ### 1　选出要考的三段
 

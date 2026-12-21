@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import * as api from "../api/endpoints";
 import { ApiError } from "../api/client";
-import { isPublicMode } from "../demo/mode";
 import { useWorkflow } from "../store";
 import { useToast } from "../components/ui/toast";
 import { Badge, Card, Progress } from "../components/ui/primitives";
@@ -92,7 +91,6 @@ export function ExtractPage() {
         ai_profile_id: activeProfileId,
         consent_id: consentId,
         target_question_count: targetQuestions,
-        ...(isPublicMode ? { question_config: questionConfig } : {}),
       });
       setJob(null);
       setExtractionJobId(result.job_id);
@@ -189,7 +187,7 @@ export function ExtractPage() {
             <div className="flex flex-wrap items-center gap-2">
               {!terminal && (
                 <Badge tone={connected ? "success" : "warning"}>
-                  {isPublicMode ? "✓ 进度自动刷新" : connected ? "✓ 实时连接" : "… 正在恢复连接"}
+                  {connected ? "✓ 实时连接" : "… 正在恢复连接"}
                 </Badge>
               )}
               {job && (

@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import * as api from "../api/endpoints";
 import { ApiError } from "../api/client";
-import { isPublicMode } from "../demo/mode";
 import { useWorkflow } from "../store";
 import { useToast } from "../components/ui/toast";
 import { Badge, Card, Checkbox } from "../components/ui/primitives";
@@ -129,11 +128,7 @@ export function UploadPage() {
         step={1}
         kicker="上传文档"
         title="上传制度文档"
-        description={
-          isPublicMode
-            ? "支持文字版 PDF 和 DOCX。公共体验单文件最大 15 MB、一次最多 3 个、最多保留 9 份文档，单篇最多读取约 6 万字。文档只保存在你的浏览器中。"
-            : "支持文字版 PDF 和 DOCX。单文件最大 50 MB，一次最多 10 个文件，总计不超过 200 MB。加密或损坏文件会在解析时给出提示。"
-        }
+        description="支持文字版 PDF 和 DOCX。单文件最大 50 MB，一次最多 10 个文件，总计不超过 200 MB。加密或损坏文件会在解析时给出提示。"
         aside={
           <div className="ui-folio">
             <Stat
@@ -187,7 +182,7 @@ export function UploadPage() {
                 拖拽文件到此处，或点击选择文件
               </p>
               <p className="mt-1.5 text-[length:var(--text-xs)] tracking-[0.02em] text-[var(--color-muted)]">
-                {isPublicMode ? "PDF / DOCX · 单文件 ≤ 15 MB · 一次最多 3 个" : "PDF / DOCX · 单文件 ≤ 50 MB · 一次最多 10 个"}
+                PDF / DOCX · 单文件 ≤ 50 MB · 一次最多 10 个
               </p>
             </div>
             <span className="inline-flex min-h-10 items-center gap-2 border border-[var(--color-rule-strong)] bg-[var(--color-paper-hi)]/80 px-4 text-[length:var(--text-sm)] text-[var(--color-ink)] transition-colors group-hover:border-[var(--color-accent)] group-hover:text-[var(--color-accent)]">

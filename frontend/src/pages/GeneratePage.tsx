@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import * as api from "../api/endpoints";
 import { ApiError } from "../api/client";
-import { isPublicMode } from "../demo/mode";
 import { useWorkflow } from "../store";
 import { useToast } from "../components/ui/toast";
 import { Badge, Card, Progress } from "../components/ui/primitives";
@@ -79,9 +78,9 @@ export function GeneratePage() {
   const progressTotal = job?.total || latest?.total || total;
   const readyCount = job?.current ?? latest?.current ?? 0;
   const failedCount = job?.failed_count ?? events.filter((e) => e.message?.includes("未生成成功")).length;
-  const passedCount = isPublicMode ? Math.max(0, readyCount - failedCount) : readyCount;
-  const missingCount = Math.max(0, progressTotal - passedCount - (isPublicMode ? 0 : failedCount));
-  const stageMessage = job?.error?.message ?? (isPublicMode ? job?.stage : latest?.message);
+  const passedCount = readyCount;
+  const missingCount = Math.max(0, progressTotal - passedCount - failedCount);
+  const stageMessage = job?.error?.message ?? latest?.message;
   const percent = progressTotal ? Math.round((readyCount / progressTotal) * 100) : 0;
 
   async function start() {
@@ -218,7 +217,7 @@ export function GeneratePage() {
             <div className="flex flex-wrap items-center gap-2">
               {!terminal && (
                 <Badge tone={connected ? "success" : "warning"}>
-                  {isPublicMode ? "✓ 进度自动刷新" : connected ? "✓ 实时连接" : "… 正在恢复连接"}
+                  {connected ? "✓ 实时连接" : "… 正在恢复连接"}
                 </Badge>
               )}
               {job && (
@@ -245,7 +244,7 @@ export function GeneratePage() {
 
           <div className="mt-5 grid gap-px border border-[var(--color-rule)] bg-[var(--color-rule)] sm:grid-cols-3">
             <div className="bg-[var(--color-paper-2)] p-4">
-              <Stat label={isPublicMode ? "校验通过" : "已完成"} value={passedCount} unit="题" tone="success" />
+              <Stat label="已完成" value={passedCount} unit="题" tone="success" />
             </div>
             <div className="bg-[var(--color-paper-2)] p-4">
               <Stat label="失败" value={failedCount} unit="题" tone={failedCount ? "danger" : "neutral"} />
@@ -262,7 +261,7 @@ export function GeneratePage() {
             </div>
           )}
           <Notice tone="info" className="mt-4">
-            {isPublicMode ? "浏览器" : "后端"}会逐题保存进度，刷新或中断后可继续。
+            后端会逐题保存进度，刷新或中断后可继续。
           </Notice>
           <div className="mt-5 flex flex-wrap gap-2 border-t border-[var(--color-rule-strong)] pt-4">
             {!terminal ? (

@@ -37,7 +37,6 @@ frontend/e2e-data/
 # 环境与编辑器
 .env
 .env.*
-!.env.demo
 !.env.public
 !.env.publicmock
 .DS_Store

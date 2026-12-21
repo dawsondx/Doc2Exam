@@ -75,7 +75,6 @@ describe("双模式同源存储隔离", () => {
 
     vi.resetModules();
     vi.doMock("../src/demo/mode", () => ({
-      isDemoMode: false,
       isPublicMode: true,
       isPublicMockAi: true,
     }));
@@ -180,7 +179,6 @@ describe("双向入口渲染与桌面端隔离", () => {
 
     vi.resetModules();
     vi.doMock("../src/demo/mode", () => ({
-      isDemoMode: false,
       isPublicMode: true,
       isPublicMockAi: false,
     }));
@@ -213,7 +211,6 @@ describe("双向入口渲染与桌面端隔离", () => {
 
     vi.resetModules();
     vi.doMock("../src/demo/mode", () => ({
-      isDemoMode: false,
       isPublicMode: true,
       isPublicMockAi: true,
     }));
@@ -266,7 +263,6 @@ describe("双向入口渲染与桌面端隔离", () => {
 
     vi.resetModules();
     vi.doMock("../src/demo/mode", () => ({
-      isDemoMode: false,
       isPublicMode: false,
       isPublicMockAi: false,
     }));

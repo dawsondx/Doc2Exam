@@ -170,7 +170,3 @@ def validate_fill_blank(
     if any((alt or "").strip() == "" for alt in (acceptable_answers or [])):
         report.issue("ACCEPTABLE_ANSWERS_INVALID", "同义答案不得包含空字符串。")
     return report
-
-
-def normalize_options_dedupe(options: list[str]) -> list[str]:
-    return [o.strip() for o in options if o and o.strip()]

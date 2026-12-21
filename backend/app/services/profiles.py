@@ -326,28 +326,6 @@ def create_consent(profile_id: str, accepted: bool, disclosure_version: str) -> 
         session.close()
 
 
-def verify_consent(profile: AIProfile, consent_id: str) -> DataSharingConsent:
-    """校验 Consent 与当前指纹一致且未撤销;失败抛 ApiError。"""
-    session = get_session_factory()()
-    try:
-        consent = session.get(DataSharingConsent, consent_id)
-        if (
-            consent is None
-            or consent.ai_profile_id != profile.id
-            or consent.revoked_at is not None
-        ):
-            raise ApiError(409, "AI_CONSENT_REQUIRED",
-                           "当前 AI 配置尚未获得业务数据发送确认。",
-                           "查看发送范围并确认")
-        if consent.profile_fingerprint != current_fingerprint(profile):
-            raise ApiError(409, "AI_CONSENT_REQUIRED",
-                           "配置已修改,原数据发送确认已失效。",
-                           "重新确认数据发送范围")
-        return consent
-    finally:
-        session.close()
-
-
 def revoke_consent(consent_id: str) -> dict[str, Any]:
     session = get_session_factory()()
     try:

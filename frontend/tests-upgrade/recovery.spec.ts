@@ -6,6 +6,8 @@ import type { AiTask } from "../src/public/model";
 import type { Draft } from "../src/public/workflow";
 
 // 两版均使用未压缩的 publicmock 构建。完全在浏览器路由中切换，保留同源 IndexedDB。
+// 注意：76a12a9 起 publicmock 与正式版隔离为 ai-quiz-public-demo / tiyin-demo-draft；
+// 下方 177e196 跨版本升级用例仍保留旧版 ai-quiz-public 库名以记录历史升级契约。
 const origin = "http://127.0.0.1:49271";
 test.setTimeout(60000);
 const button = (page: Page, name: string | RegExp) => page.getByRole("button", { name, exact:true });
@@ -320,7 +322,7 @@ for (const width of [390,1440]) {
       if (width === 390 && !(await page.locator(".shelf").isVisible())) await button(page,"文档与历史").click();
       await button(page,name).click();
     }
-    const read = (p: Page): Promise<Draft> => p.evaluate(() => JSON.parse(sessionStorage.getItem("tiyin-draft")!));
+    const read = (p: Page): Promise<Draft> => p.evaluate(() => JSON.parse(sessionStorage.getItem("tiyin-demo-draft")!));
     const snapshots: Record<string,Draft> = {};
     async function verify(p: Page, name: string, ids: string[], values: number[], manual: boolean) {
       await p.reload();
@@ -453,7 +455,7 @@ for (const width of [390,1440]) {
     const count = page.getByLabel("判断题数量");
     const alert = page.getByRole("alert");
     const retry = button(page,"重试保存");
-    const read = () => page.evaluate(() => sessionStorage.getItem("tiyin-draft"));
+    const read = () => page.evaluate(() => sessionStorage.getItem("tiyin-demo-draft"));
     await expect(count).toHaveValue("3");
     const previous = await read();
     for (const recover of [false,true]) {
@@ -463,7 +465,7 @@ for (const width of [390,1440]) {
         window.scrollTo(0,document.body.scrollHeight);
         const write = Storage.prototype.setItem;
         Storage.prototype.setItem = function(key,value) {
-          if (key === "tiyin-draft" && !document.body.dataset.restored)
+          if (key === "tiyin-demo-draft" && !document.body.dataset.restored)
             throw new DOMException("full","QuotaExceededError");
           write.call(this,key,value);
         };

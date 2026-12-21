@@ -43,10 +43,6 @@ class CallStats:
         self.output_tokens += other.output_tokens
 
 
-class TransportError(Exception):
-    """传输层错误(可按 6.3 策略重试)。"""
-
-
 class AICapabilityError(Exception):
     """端点能力不支持(不重试,触发降级)。"""
 
@@ -329,24 +325,3 @@ async def plain_call(client: AIClient, system: str, user: str) -> str:
     if client.mock:
         return config.CONNECTION_TEST_STRING
     return await _raw_call(client, system, user, response_format=None)
-
-
-def make_client(
-    *,
-    base_url: str,
-    model: str,
-    api_key: str,
-    api_mode: str,
-    preferred_mode: str = "json_schema",
-    max_output_tokens: int = 4_096,
-    mock: bool = False,
-) -> AIClient:
-    return AIClient(
-        base_url=base_url,
-        model=model,
-        api_key=api_key if not mock else "mock-key",
-        api_mode=api_mode,
-        preferred_mode=preferred_mode,
-        max_output_tokens=max_output_tokens,
-        mock=mock,
-    )

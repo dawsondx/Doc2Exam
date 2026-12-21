@@ -1,10 +1,10 @@
 import { Workbench } from "./public/Workbench";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import { AppShell } from "./components/AppShell";
 import { resumeJob } from "./api/endpoints";
 import { ApiError } from "./api/client";
 import { ToastProvider, useToast } from "./components/ui/toast";
-import { isDemoMode, isPublicMode } from "./demo/mode";
+import { isPublicMode } from "./demo/mode";
 import { Icon } from "./components/ui/icons";
 import { WorkflowProvider, useWorkflow } from "./store";
 import { UploadPage } from "./pages/UploadPage";
@@ -39,52 +39,6 @@ function Pages() {
     default:
       return <ExportPage />;
   }
-}
-
-function SlimNotice({
-  title,
-  children,
-  onDismiss,
-  dismissLabel,
-}: {
-  title: string;
-  children: ReactNode;
-  onDismiss: () => void;
-  dismissLabel: string;
-}) {
-  return (
-    <div className="mb-6 flex items-start gap-2.5 border-y border-[var(--color-rule)] bg-[#f8f2e7]/70 px-3 py-2.5 sm:gap-4">
-      <Icon name="sparkles" size={13} className="mt-1 shrink-0 text-[var(--color-accent)] sm:mt-0" />
-      <div className="min-w-0 flex-1 sm:flex sm:items-baseline sm:gap-3">
-        <p className="font-[family-name:var(--font-display)] text-[12px] font-semibold text-[var(--color-ink)] sm:shrink-0 sm:text-[13px]">
-          {title}
-        </p>
-        <p className="mt-0.5 text-[11px] leading-5 text-[var(--color-neutral)] sm:mt-0">{children}</p>
-      </div>
-      <button
-        type="button"
-        onClick={onDismiss}
-        className="shrink-0 text-[var(--color-muted)] transition-colors hover:text-[var(--color-ink)]"
-        aria-label={dismissLabel}
-      >
-        <Icon name="x" size={14} />
-      </button>
-    </div>
-  );
-}
-
-function DemoNotice() {
-  const [dismissed, setDismissed] = useState(false);
-  if (!isDemoMode || dismissed) return null;
-  return (
-    <SlimNotice
-      title="交互演示 · 内置示例数据"
-      onDismiss={() => setDismissed(true)}
-      dismissLabel="关闭演示说明"
-    >
-      可以从上传一路走到导出，体验完整的 8 步流程。所有数据只存在于当前浏览器，刷新后重置；真实文档解析、AI 调用与 Word 导出请在桌面版中使用。
-    </SlimNotice>
-  );
 }
 
 function InterruptedBanner() {
@@ -169,7 +123,6 @@ export default function App() {
     <ToastProvider>
       <WorkflowProvider>
         {isPublicMode ? <Workbench /> : <AppShell mockMode={mockMode}>
-          <DemoNotice />
           <InterruptedBanner />
           <WorkflowStage />
         </AppShell>}
